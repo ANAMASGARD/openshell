@@ -7,11 +7,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+PAYLOAD_IMAGE_DIR="/etc/openshell/agent-payload"
 
 OPENSHELL_BIN="${OPENSHELL_BIN:-openshell}"
 AGENT_ARG="${OPENSHELL_AGENT_DIR:-}"
 GATEWAY_OVERRIDE=""
 SANDBOX_NAME_OVERRIDE=""
+WAKE=0
+LAUNCH_OPTION=""
 SANDBOX_FROM_OVERRIDE=""
 AGENT_IMAGE=""
 K3D_CLUSTER=""
@@ -32,6 +35,7 @@ AGENT_OPTIONS=()
 
 usage() {
     printf '%s\n' 'Usage: scripts/agents/run.sh --agent <name-or-path> [options] "agent prompt"'
+    printf '%s\n' '       scripts/agents/run.sh --agent <name-or-path> [--gateway NAME] --wake NAME'
     cat <<'EOF'
 
 Options:
@@ -50,6 +54,7 @@ Options:
   --codex-bin PATH        Upload this Codex executable into the sandbox
   --once                  Run one bounded agent cycle
   --watch                 Keep the sandbox alive and re-run bounded cycles
+  --wake NAME             Request the next cycle of a running watcher now
   --poll-interval SECONDS Sleep duration between watch cycles
   --option NAME=VALUE     Set a runtime option declared in the agent manifest
   --reset-refresh         Replace refresh material from host auth (except GitHub App keys)
@@ -72,6 +77,10 @@ require_cmd() {
 }
 
 while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --agent|--gateway|--wake) ;;
+        --*) LAUNCH_OPTION="$1" ;;
+    esac
     case "$1" in
         --agent)
             [[ $# -ge 2 ]] || fail "--agent requires a value"
@@ -148,6 +157,13 @@ while [[ $# -gt 0 ]]; do
             RUN_MODE_OVERRIDE="watch"
             shift
             ;;
+        --wake)
+            [[ $# -ge 2 && -n "$2" ]] || fail "--wake requires a sandbox name"
+            [[ "$WAKE" == 0 ]] || fail "specify --wake only once"
+            WAKE=1
+            SANDBOX_NAME_OVERRIDE="$2"
+            shift 2
+            ;;
         --poll-interval)
             [[ $# -ge 2 ]] || fail "--poll-interval requires a value"
             POLL_INTERVAL_OVERRIDE="$2"
@@ -184,7 +200,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$AGENT_ARG" ]] || { usage >&2; exit 2; }
-[[ $# -gt 0 || "$BUILD_ONLY" == 1 ]] || { usage >&2; exit 2; }
+if [[ "$WAKE" == 1 ]]; then
+    [[ -z "$LAUNCH_OPTION" ]] || fail "--wake cannot be combined with $LAUNCH_OPTION"
+    [[ $# -eq 0 ]] || fail "--wake does not accept a prompt"
+else
+    [[ $# -gt 0 || "$BUILD_ONLY" == 1 ]] || { usage >&2; exit 2; }
+fi
 USER_PROMPT="$*"
 if [[ -n "$AGENT_IMAGE" ]]; then
     [[ -z "$SANDBOX_FROM_OVERRIDE${GATOR_SANDBOX_FROM:-}$CODEX_LOCAL_BIN" ]] || fail "--image cannot be combined with --from, GATOR_SANDBOX_FROM, or --codex-bin"
@@ -674,6 +695,13 @@ SANDBOX_NAME="${SANDBOX_NAME_OVERRIDE:-${GATOR_SANDBOX_NAME:-$SANDBOX_NAME_PREFI
 # segments must fit together in one DNS label. Check before any build or writes.
 [[ ${#SANDBOX_NAME} -le 19 ]] || fail "invalid sandbox name '$SANDBOX_NAME': maximum length is 19 characters"
 [[ "$SANDBOX_NAME" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || fail "invalid sandbox name '$SANDBOX_NAME': expected a DNS-1123 label (lowercase letters, digits, internal hyphens)"
+
+if [[ "$WAKE" == 1 ]]; then
+    openshell_cmd sandbox exec "$SANDBOX_NAME" --no-tty --no-login-shell -- \
+        bash "$PAYLOAD_IMAGE_DIR/runtime/supervisor.sh" wake
+    exit 0
+fi
+
 SANDBOX_FROM="${SANDBOX_FROM_OVERRIDE:-${GATOR_SANDBOX_FROM:-$(resolve_manifest_path "$SANDBOX_FROM_DEFAULT")}}"
 RUN_MODE="${RUN_MODE_OVERRIDE:-$RUNTIME_MODE}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_OVERRIDE:-$RUNTIME_POLL_INTERVAL_SECONDS}"
@@ -707,7 +735,6 @@ done
 
 PAYLOAD_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/openshell-agent.XXXXXX")"
 PAYLOAD_DIR="$PAYLOAD_PARENT/payload"
-PAYLOAD_IMAGE_DIR="/etc/openshell/agent-payload"
 cleanup_payload() {
     rm -rf "$PAYLOAD_PARENT"
 }

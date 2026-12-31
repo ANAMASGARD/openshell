@@ -5,6 +5,37 @@
 
 set -euo pipefail
 
+STATE_DIR="${OPENSHELL_AGENT_STATE_DIR:-/sandbox/.openshell-agent}"
+WAKE_FIFO="$STATE_DIR/wake.fifo"
+
+# A sandbox exec has no launch environment. Never start a harness or block on
+# a stale pipe left by a supervisor that was killed.
+if [[ "${1:-}" == wake ]]; then
+    shift
+    usage="Usage: bash supervisor.sh wake"
+    if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+        echo "$usage"
+        echo "Request one immediate cycle from a running watch-mode agent."
+        exit 0
+    elif [[ $# -ne 0 ]]; then
+        echo "$usage" >&2
+        exit 2
+    fi
+    exec node - "$WAKE_FIFO" <<'NODE'
+const fs = require("fs");
+const { O_WRONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+try {
+  const fd = fs.openSync(process.argv[2], O_WRONLY | O_NONBLOCK | O_NOFOLLOW);
+  if (!fs.fstatSync(fd).isFIFO()) throw new Error("expected a wake pipe");
+  fs.writeSync(fd, "\n");
+  console.log("openshell-agent: wake requested");
+} catch (error) {
+  console.error("openshell-agent: no running watch-mode supervisor available to wake:", error.message);
+  process.exitCode = 1;
+}
+NODE
+fi
+
 require_env() {
     local name="$1"
     [[ -n "${!name:-}" ]] || { echo "missing required env: $name" >&2; exit 1; }
@@ -20,7 +51,6 @@ RUN_MODE="${OPENSHELL_AGENT_RUN_MODE:-once}"
 POLL_INTERVAL_SECONDS="${OPENSHELL_AGENT_POLL_INTERVAL_SECONDS:-900}"
 MAX_TRANSIENT_FAILURES="${OPENSHELL_AGENT_MAX_TRANSIENT_FAILURES:-5}"
 HEARTBEAT_SECONDS="${OPENSHELL_AGENT_HEARTBEAT_SECONDS:-60}"
-STATE_DIR="${OPENSHELL_AGENT_STATE_DIR:-/sandbox/.openshell-agent}"
 STATE_HISTORY_LIMIT="${OPENSHELL_AGENT_STATE_HISTORY_LIMIT:-100}"
 MAX_NOTES_LENGTH="${OPENSHELL_AGENT_MAX_NOTES_LENGTH:-2048}"
 MAX_SLEEP_SECONDS=86400
@@ -144,12 +174,14 @@ state_record_json() {
             --arg harness "$OPENSHELL_AGENT_HARNESS" \
             --arg run_mode "$RUN_MODE" \
             --argjson cycle "$cycle" \
+            --arg trigger "$trigger" \
+            --argjson wake_requests "$wake_requests" \
             --arg supervisor_state "$supervisor_state" \
             --arg harness_status "$harness_status" \
             --argjson result "$result_json" \
             '{schema_version:1, recorded_at:$recorded_at, agent_id:$agent_id,
-              harness:$harness, run_mode:$run_mode, cycle:$cycle,
-              supervisor_state:$supervisor_state,
+              harness:$harness, run_mode:$run_mode, cycle:$cycle, trigger:$trigger,
+              wake_requests:$wake_requests, supervisor_state:$supervisor_state,
               harness_exit_code:(if $harness_status == "" then null else ($harness_status | tonumber) end),
               result:$result}'
         return
@@ -158,7 +190,7 @@ state_record_json() {
 import json
 import sys
 
-recorded_at, agent_id, harness, run_mode, cycle, state, harness_status, result = sys.argv[1:]
+recorded_at, agent_id, harness, run_mode, cycle, trigger, wake_requests, state, harness_status, result = sys.argv[1:]
 print(json.dumps({
     "schema_version": 1,
     "recorded_at": recorded_at,
@@ -166,12 +198,14 @@ print(json.dumps({
     "harness": harness,
     "run_mode": run_mode,
     "cycle": int(cycle),
+    "trigger": trigger,
+    "wake_requests": int(wake_requests),
     "supervisor_state": state,
     "harness_exit_code": int(harness_status) if harness_status else None,
     "result": json.loads(result),
 }, separators=(",", ":")))
 ' "$recorded_at" "${OPENSHELL_AGENT_ID:-unknown}" "$OPENSHELL_AGENT_HARNESS" \
-        "$RUN_MODE" "$cycle" "$supervisor_state" "$harness_status" "$result_json"
+        "$RUN_MODE" "$cycle" "$trigger" "$wake_requests" "$supervisor_state" "$harness_status" "$result_json"
 }
 
 persist_state() {
@@ -231,23 +265,47 @@ safe_sleep_seconds() {
     printf '%s\n' "$value"
 }
 
+open_wake_fifo() {
+    # Replace a stale pipe, but leave any other file at this path untouched.
+    if [[ -p "$WAKE_FIFO" ]]; then
+        rm -f "$WAKE_FIFO" || return 1
+    fi
+    mkfifo -m 600 "$WAKE_FIFO" || return 1
+    trap 'if [[ -p "$WAKE_FIFO" ]]; then rm -f "$WAKE_FIFO"; fi' EXIT
+    # Hold both ends open during the harness and between wake writers.
+    exec 9<>"$WAKE_FIFO"
+}
+
 sleep_with_heartbeat() {
     local total_seconds="$1"
     local reason="$2"
     local remaining="$total_seconds"
 
-    if [[ "$HEARTBEAT_SECONDS" -le 0 ]]; then
-        sleep "$remaining"
-        return
-    fi
-
+    trigger="${3:-schedule}"
+    wake_requests=0
     while [[ "$remaining" -gt 0 ]]; do
         local chunk="$remaining"
-        if [[ "$chunk" -gt "$HEARTBEAT_SECONDS" ]]; then
+        if [[ "$HEARTBEAT_SECONDS" -gt 0 && "$chunk" -gt "$HEARTBEAT_SECONDS" ]]; then
             chunk="$HEARTBEAT_SECONDS"
         fi
 
-        sleep "$chunk"
+        if [[ "$wake_enabled" == false ]]; then
+            sleep "$chunk"
+        elif IFS= read -r -u 9 -t "$chunk" _; then
+            # Each request is one newline. Count the whole burst as one cycle.
+            wake_requests=1
+            while IFS= read -r -u 9 -t 0 _; do
+                IFS= read -r -u 9 -n 1 _
+                wake_requests=$((wake_requests + 1))
+            done
+            trigger=wake
+            return
+        elif [[ $? -le 128 ]]; then
+            echo "openshell-agent: wake read failed, continuing scheduled polling" >&2
+            exec 9>&-
+            wake_enabled=false
+            sleep "$chunk"
+        fi
         remaining=$((remaining - chunk))
 
         if [[ "$remaining" -gt 0 ]]; then
@@ -288,7 +346,7 @@ retry_watch_cycle() {
     else
         echo "openshell-agent: transient watch failure $transient_failures ($reason); retrying in ${retry_seconds}s" >&2
     fi
-    sleep_with_heartbeat "$retry_seconds" "$reason"
+    sleep_with_heartbeat "$retry_seconds" "$reason" retry
     if [[ "$advance_backoff" == "true" ]]; then
         transient_backoff_seconds=$((transient_backoff_seconds * 2))
         cap_transient_backoff
@@ -326,6 +384,19 @@ run_cycle() {
     return "$status"
 }
 
+trigger=once
+wake_requests=0
+wake_enabled=false
+if [[ "$RUN_MODE" == watch ]]; then
+    trigger=startup
+    mkdir -p "$STATE_DIR"
+    if open_wake_fifo; then
+        wake_enabled=true
+    else
+        echo "openshell-agent: wake disabled, continuing scheduled polling" >&2
+    fi
+fi
+
 cycle=0
 transient_failures=0
 transient_backoff_seconds=30
@@ -333,11 +404,11 @@ cap_transient_backoff
 
 while true; do
     cycle=$((cycle + 1))
-    echo "openshell-agent: starting $RUN_MODE cycle $cycle with harness $OPENSHELL_AGENT_HARNESS" >&2
+    echo "openshell-agent: starting $RUN_MODE cycle $cycle with harness $OPENSHELL_AGENT_HARNESS (trigger: $trigger)" >&2
     persist_state "running"
     output_file="$(mktemp /tmp/openshell-agent-cycle.XXXXXX)"
 
-    if run_cycle "$output_file"; then
+    if run_cycle "$output_file" 9>&-; then
         harness_status=0
     else
         harness_status=$?
