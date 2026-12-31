@@ -281,7 +281,8 @@ sleep_with_heartbeat() {
         if [[ "$wake_enabled" == false ]]; then
             sleep "$chunk"
         elif IFS= read -r -u 9 -t "$chunk" _; then
-            # Coalesce queued requests into this one cycle.
+            # Coalesce queued requests into this one cycle. The timeout keeps
+            # stray bytes without a newline from blocking the supervisor.
             while IFS= read -r -u 9 -t 0.1 _; do :; done
             trigger=wake
             return

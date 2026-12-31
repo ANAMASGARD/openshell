@@ -353,6 +353,27 @@ test_python_json_fallback() (
     printf 'ok - Python fallback matches jq state records\n'
 )
 
+test_wake_ignores_stray_bytes() (
+    local tmp pid
+    tmp="$(mktemp -d)"
+    export OPENSHELL_AGENT_STATE_DIR="$tmp/state"
+    make_payload "$tmp/payload" "$(cat <<'ADAPTER'
+if [[ "$(jq -r .cycle "$OPENSHELL_AGENT_STATE_DIR/status.json")" == 1 ]]; then
+    printf '\n\0' > "$OPENSHELL_AGENT_STATE_DIR/wake.fifo"
+    echo 'OPENSHELL_AGENT_RESULT {"status":"waiting","next_poll_seconds":900}'
+else
+    echo 'OPENSHELL_AGENT_RESULT {"status":"complete"}'
+fi
+ADAPTER
+)"
+    OPENSHELL_AGENT_HARNESS=test OPENSHELL_AGENT_RUN_MODE=watch OPENSHELL_AGENT_HEARTBEAT_SECONDS=0 \
+        bash "$tmp/payload/runtime/supervisor.sh" > "$tmp/output" 2>&1 &
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+    wait_for "$tmp/output" grep -q 'openshell-agent: complete' "$tmp/output"
+    printf 'ok - stray bytes after a wake do not block the supervisor\n'
+)
+
 test_wake_requires_live_watcher() (
     local tmp
     tmp="$(mktemp -d)"
@@ -495,6 +516,7 @@ test_watch_wake 1
 test_watch_wake 0
 test_watch_replaces_stale_wake_fifo
 test_python_json_fallback
+test_wake_ignores_stray_bytes
 test_wake_requires_live_watcher
 test_persists_agent_notes_and_terminal_state
 test_bounds_state_history
