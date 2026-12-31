@@ -31,6 +31,7 @@ chmod +x "$tmp/bin/openshell" "$tmp/bin/docker"
 cat > "$tmp/bin/wake-cli" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$WAKE_CALLS"
+cat >> "$WAKE_CALLS.stdin"
 exit "${WAKE_EXIT:-0}"
 SH
 chmod +x "$tmp/bin/wake-cli"
@@ -56,6 +57,11 @@ reject_wake --wake 'invalid/name'
 reject_wake --wake watcher 'replacement assignment'
 reject_wake --name another --wake watcher
 [[ "$(wc -l < "$tmp/wake.calls")" -eq 2 ]]
+# Wake must leave the caller's input for later loop iterations.
+printf 'first\nsecond\n' > "$tmp/names"
+while IFS= read -r name; do wake_gator --wake "$name"; done < "$tmp/names"
+grep -q ' sandbox exec second ' "$tmp/wake.calls"
+[[ ! -s "$tmp/wake.calls.stdin" ]]
 echo 'ok - wake only runs sandbox exec, propagates failures and rejects launch options'
 
 capture_build() {

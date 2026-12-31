@@ -697,7 +697,7 @@ SANDBOX_NAME="${SANDBOX_NAME_OVERRIDE:-${GATOR_SANDBOX_NAME:-$SANDBOX_NAME_PREFI
 
 if [[ "$WAKE" == 1 ]]; then
     openshell_cmd sandbox exec "$SANDBOX_NAME" --no-tty --no-login-shell -- \
-        bash "$PAYLOAD_IMAGE_DIR/runtime/supervisor.sh" wake
+        bash "$PAYLOAD_IMAGE_DIR/runtime/supervisor.sh" wake </dev/null
     exit 0
 fi
 

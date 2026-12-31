@@ -174,7 +174,7 @@ To request an immediate cycle in an existing watcher, use either command.
 ```shell
 ./scripts/agents/run.sh --agent gator --gateway dev --wake gtr-pr-1234-watch
 openshell --gateway dev sandbox exec gtr-pr-1234-watch --no-tty --no-login-shell -- \
-  bash /etc/openshell/agent-payload/runtime/supervisor.sh wake
+  bash /etc/openshell/agent-payload/runtime/supervisor.sh wake </dev/null
 ```
 
 Wake requires agent payloads that include it (Gator 38 or later). It skips
