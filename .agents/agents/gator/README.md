@@ -25,7 +25,7 @@ By default the launcher uses `.agents/agents/gator/Dockerfile` as the sandbox im
 
 The PR assignment, operator test authorization, harness selection, watch mode, and polling interval are runtime inputs, not rendered image contents. The launcher supplies the non-secret assignment as `OPENSHELL_AGENT_TASK` in the canonical process command. The supervisor assembles the prompt once in memory and sends it to each harness cycle on stdin; cycles do not read task instructions from an agent-writable file. Assignment text is literal data, so shell syntax and template tokens inside it are not evaluated. Do not put credentials in assignments; use providers. Runtime command metadata can contain the assignment. This separates reusable tooling from per-run instructions; it does not make prompt instructions a security boundary.
 
-Without `--image`, the launcher builds and tags an image for each launch,
+Without `--image`, the launcher builds and tags an image for each invocation,
 but task-only or supervision-setting changes reuse identical tooling build
 inputs. Docker and Podman builds use the gateway's engine; an explicit
 `CONTAINER_ENGINE` must match it.
@@ -33,22 +33,15 @@ inputs. Docker and Podman builds use the gateway's engine; an explicit
 ## Wake a watcher
 
 After pushing a fix or clearing a blocker, ask the running watcher to check
-again. Use its existing gateway and sandbox name, without a new prompt.
+again:
 
 ```shell
 ./.agents/agents/gator/run.sh --gateway docker-dev --wake gtr-pr-1234-watch
 ```
 
-A sleeping watcher starts its next cycle immediately. During a review, one
-or more requests queue a single follow-up after the review finishes. The
-watcher keeps its assignment, history, providers, same-SHA guard and review
-budgets. A terminal result still stops it.
-
-Check `trigger` in `/sandbox/.openshell-agent/status.json` or the adjacent
-`history.jsonl` for `startup`, `schedule`, `retry` or `wake`. For a wake,
-`wake_requests` shows how many requests started that cycle. Wake requires
-Gator payload 38 or later. If the wake pipe is unavailable, the watcher
-logs a warning and keeps polling on schedule.
+The same-SHA guard and review budgets still apply. See
+[Runtime Modes](../../../scripts/agents/README.md#runtime-modes) for wake
+behavior and status fields.
 
 ## Kubernetes image delivery
 

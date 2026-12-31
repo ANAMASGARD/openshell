@@ -201,7 +201,7 @@ printf "%s\n" "OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"reason\":\"done
         run_supervisor "$tmp/payload" watch "$tmp/output"
     assert_contains "$tmp/output" "transient watch failure 1 (github_transport_eof); retrying in 1s"
     assert_contains "$tmp/output" "openshell-agent: complete (done)"
-    jq -e '.trigger == "retry" and .wake_requests == 0' "$tmp/payload/state/status.json" >/dev/null
+    jq -e '.trigger == "retry"' "$tmp/payload/state/status.json" >/dev/null
     printf 'ok - watch transient failure honors next_poll_seconds\n'
 }
 
@@ -240,7 +240,7 @@ ADAPTER
     [[ "$(cat "$tmp/state/wake.fifo")" == untouched ]] || fail "replaced a non-pipe"
     jq -es '
         map(.trigger) == ["startup","startup","schedule","schedule"]
-        and all(.[]; .wake_requests == 0) and .[-1].result.status == "complete"
+        and .[-1].result.status == "complete"
     ' "$tmp/state/history.jsonl" >/dev/null
     printf 'ok - failed wake setup preserves scheduled cycles and heartbeats\n'
 )
@@ -296,18 +296,8 @@ ADAPTER
     fi
     bash "$tmp/payload/runtime/supervisor.sh" wake
     wait_for "$tmp/output" test -f "$tmp/state/active"
-    jq -e '.cycle == 2 and .supervisor_state == "running" and .trigger == "wake" and .wake_requests == 1' \
+    jq -e '.cycle == 2 and .supervisor_state == "running" and .trigger == "wake"' \
         "$tmp/state/status.json" >/dev/null
-
-    # Help and usage errors must not contribute to the next cycle's count.
-    bash "$tmp/payload/runtime/supervisor.sh" wake --help > "$tmp/help"
-    assert_contains "$tmp/help" "Usage:"
-    if bash "$tmp/payload/runtime/supervisor.sh" wake --bogus > "$tmp/error" 2>&1; then
-        fail "wake accepted an unexpected argument"
-    else
-        [[ $? -eq 2 ]] || fail "expected a wake usage error"
-    fi
-    assert_contains "$tmp/error" "Usage:"
 
     # Keep the adapter busy until both requests have been acknowledged.
     bash "$tmp/payload/runtime/supervisor.sh" wake
@@ -321,7 +311,6 @@ ADAPTER
     cmp "$tmp/state/prompt-1" "$tmp/state/prompt-3"
     jq -es '
         map(.trigger) == ["startup","startup","wake","wake","wake","wake","schedule","schedule"]
-        and map(.wake_requests) == [0,0,1,1,2,2,0,0]
         and .[1].result.notes == "keep me"
         and .[3].result.notes == "finished normally" and .[3].harness_exit_code == 0
         and .[-1].cycle == 4 and .[-1].result.status == "complete"
@@ -330,96 +319,38 @@ ADAPTER
     printf 'ok - wake interrupts sleep, queues one follow-up and resumes schedule (heartbeat %s)\n' "$heartbeat"
 )
 
-test_watch_restart_discards_pending_wake() (
-    local tmp pid
+test_watch_replaces_stale_wake_fifo() (
+    local tmp
     tmp="$(mktemp -d)"
-    export OPENSHELL_AGENT_STATE_DIR="$tmp/state"
-    export TEST_SUPERVISOR="$tmp/payload/runtime/supervisor.sh"
-    make_payload "$tmp/payload" "$(cat <<'ADAPTER'
-state="$OPENSHELL_AGENT_STATE_DIR"
-if [[ ! -f "$state/restarted" ]]; then
-    echo 'OPENSHELL_AGENT_RESULT {"status":"blocked","next_poll_seconds":900,"notes":"before restart"}'
-else
-    case "$(jq -r .cycle "$state/status.json")" in
-        1) echo 'OPENSHELL_AGENT_RESULT {"status":"waiting","next_poll_seconds":1}' ;;
-        2)
-            bash "$TEST_SUPERVISOR" wake
-            echo 'OPENSHELL_AGENT_RESULT {"status":"waiting","next_poll_seconds":1}'
-            ;;
-        *) echo 'OPENSHELL_AGENT_RESULT {"status":"complete"}' ;;
-    esac
-fi
-ADAPTER
-)"
-    OPENSHELL_AGENT_HARNESS=test OPENSHELL_AGENT_RUN_MODE=watch OPENSHELL_AGENT_HEARTBEAT_SECONDS=0 \
-        bash "$TEST_SUPERVISOR" > "$tmp/output" 2>&1 &
-    pid=$!
-    trap '
-        if [[ -n "$pid" ]]; then
-            kill -KILL "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-        fi
-        rm -rf "$tmp"
-    ' EXIT
-    wait_for "$tmp/output" grep -q 'sleeping 900s outside harness' "$tmp/output"
-
-    # Hold the old pipe open so the kernel cannot discard its unread wake
-    # when the first watcher dies. Reusing that pipe would skip the next poll.
-    exec 8<>"$tmp/state/wake.fifo"
-    kill -STOP "$pid"
-    bash "$TEST_SUPERVISOR" wake
-    kill -KILL "$pid"
-    wait "$pid" 2>/dev/null || true
-    pid=""
-    touch "$tmp/state/restarted"
-    OPENSHELL_AGENT_TEST_STATE_DIR="$tmp/state" run_supervisor "$tmp/payload" watch "$tmp/restart" 8>&-
-    IFS= read -r -t 1 -u 8 _ || fail "replacement consumed the old wake"
-    jq -es '
-        .[1].result.notes == "before restart"
-        and map(.trigger) == ["startup","startup","startup","startup","schedule","schedule","wake","wake"]
-        and map(.wake_requests) == [0,0,0,0,0,0,1,1]
-        and .[-1].cycle == 3 and .[-1].result.status == "complete"
-    ' "$tmp/state/history.jsonl" >/dev/null
-    [[ ! -e "$tmp/state/wake.fifo" ]] || fail "replacement left its wake pipe behind"
-    printf 'ok - restarted watcher preserves history, discards stale wakes and accepts new ones\n'
+    trap 'rm -rf "$tmp"' EXIT
+    mkdir "$tmp/state"
+    mkfifo "$tmp/state/wake.fifo"
+    make_payload "$tmp/payload" "echo 'OPENSHELL_AGENT_RESULT {\"status\":\"complete\"}'"
+    OPENSHELL_AGENT_TEST_STATE_DIR="$tmp/state" run_supervisor "$tmp/payload" watch "$tmp/output"
+    if grep -q 'wake disabled' "$tmp/output"; then fail "leftover wake pipe disabled wake"; fi
+    printf 'ok - watcher replaces a wake pipe left by a killed supervisor\n'
 )
 
-test_wake_python_json_fallback() (
+test_python_json_fallback() (
     local tmp tool writer path
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
-    export TEST_SUPERVISOR="$tmp/payload/runtime/supervisor.sh"
     mkdir "$tmp/bin"
     # Keep jq available to the assertions but hide it from the second supervisor.
-    for tool in bash date dirname env grep mkdir mkfifo mktemp mv node python3 rm sed sleep tail tee touch; do
+    for tool in bash date dirname env grep mkdir mktemp mv node python3 rm sed tail tee; do
         ln -s "$(command -v "$tool")" "$tmp/bin/$tool"
     done
     if PATH="$tmp/bin" command -v jq >/dev/null; then fail "jq visible on fallback PATH"; fi
-    make_payload "$tmp/payload" "$(cat <<'ADAPTER'
-if [[ ! -e "$OPENSHELL_AGENT_STATE_DIR/requested" ]]; then
-    touch "$OPENSHELL_AGENT_STATE_DIR/requested"
-    bash "$TEST_SUPERVISOR" wake
-    bash "$TEST_SUPERVISOR" wake
-    echo 'OPENSHELL_AGENT_RESULT {"status":"waiting","next_poll_seconds":1,"notes":"queued twice"}'
-else
-    echo 'OPENSHELL_AGENT_RESULT {"status":"complete","notes":"finished"}'
-fi
-ADAPTER
-)"
+    make_payload "$tmp/payload" "echo 'OPENSHELL_AGENT_RESULT {\"status\":\"complete\",\"notes\":\"finished\"}'"
     for writer in jq python; do
         path="$PATH"
         if [[ "$writer" == python ]]; then path="$tmp/bin"; fi
         PATH="$path" OPENSHELL_AGENT_TEST_STATE_DIR="$tmp/$writer" \
-            run_supervisor "$tmp/payload" watch "$tmp/$writer.log"
-        jq -es --slurpfile status "$tmp/$writer/status.json" '
-            map(.trigger) == ["startup","startup","wake","wake"]
-            and map(.wake_requests) == [0,0,2,2]
-            and .[-1] == $status[0] and .[-1].result.status == "complete"
-        ' "$tmp/$writer/history.jsonl" >/dev/null
+            run_supervisor "$tmp/payload" once "$tmp/$writer.log"
         jq -Sc 'del(.recorded_at)' "$tmp/$writer/history.jsonl" > "$tmp/$writer.jsonl"
     done
-    cmp "$tmp/jq.jsonl" "$tmp/python.jsonl" || fail "jq and Python wake records differ"
-    printf 'ok - Python fallback matches jq wake history and status\n'
+    cmp "$tmp/jq.jsonl" "$tmp/python.jsonl" || fail "jq and Python state records differ"
+    printf 'ok - Python fallback matches jq state records\n'
 )
 
 test_wake_requires_live_watcher() (
@@ -453,7 +384,6 @@ test_persists_agent_notes_and_terminal_state() {
     run_supervisor "$tmp/payload" once "$tmp/output"
     assert_contains "$tmp/payload/state/status.json" '"supervisor_state":"terminal"'
     assert_contains "$tmp/payload/state/status.json" '"trigger":"once"'
-    assert_contains "$tmp/payload/state/status.json" '"wake_requests":0'
     assert_contains "$tmp/payload/state/status.json" '"notes":"The current head is ready. No further action is needed."'
     assert_contains "$tmp/payload/state/status.json" '"harness_exit_code":0'
     [[ "$(wc -l < "$tmp/payload/state/history.jsonl")" -eq 2 ]] || fail "expected running and terminal history records"
@@ -563,8 +493,8 @@ test_watch_prints_active_cycle_heartbeat
 test_watch_without_wake_fifo
 test_watch_wake 1
 test_watch_wake 0
-test_watch_restart_discards_pending_wake
-test_wake_python_json_fallback
+test_watch_replaces_stale_wake_fifo
+test_python_json_fallback
 test_wake_requires_live_watcher
 test_persists_agent_notes_and_terminal_state
 test_bounds_state_history

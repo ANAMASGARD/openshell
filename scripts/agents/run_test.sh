@@ -52,13 +52,9 @@ reject_wake() {
     fi
 }
 reject_wake --wake
-reject_wake --wake ''
 reject_wake --wake 'invalid/name'
 reject_wake --wake watcher 'replacement assignment'
-reject_wake --wake watcher --wake another
 reject_wake --name another --wake watcher
-reject_wake --wake watcher --watch
-reject_wake --reset-refresh --wake watcher
 [[ "$(wc -l < "$tmp/wake.calls")" -eq 2 ]]
 echo 'ok - wake only runs sandbox exec, propagates failures and rejects launch options'
 

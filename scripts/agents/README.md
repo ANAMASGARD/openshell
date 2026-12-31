@@ -177,17 +177,15 @@ openshell --gateway dev sandbox exec gtr-pr-1234-watch --no-tty --no-login-shell
   bash /etc/openshell/agent-payload/runtime/supervisor.sh wake
 ```
 
-Wake skips the remaining poll or retry delay. Requests during an active
-cycle queue one follow-up unless that cycle returns a terminal result.
-The supervisor reuses the original prompt. If it cannot open the wake pipe,
-it logs a warning and continues scheduled polling. For a custom state
+Wake requires agent payloads that include it (Gator 38 or later). It skips
+the remaining poll or retry delay. Requests during an active cycle queue one
+follow-up unless that cycle returns a terminal result. The supervisor reuses
+the original prompt. If it cannot open the wake pipe, it logs
+`wake disabled` and continues scheduled polling. For a custom state
 directory, pass the same `OPENSHELL_AGENT_STATE_DIR` with `sandbox exec --env`.
 
-In `status.json` and `history.jsonl`, `trigger` identifies the first watch
-cycle (`startup`), a regular poll (`schedule`), an automatic retry (`retry`)
-or a manual wake (`wake`). Both records for a cycle show the same
-`wake_requests` count. It counts the requests that started that cycle and
-is zero for other triggers. One-shot runs record `once` and refuse wakes.
+`trigger` in `status.json` and `history.jsonl` is `startup`, `schedule`,
+`retry`, `wake`, or `once` for one-shot runs, which refuse wakes.
 
 Refresh-backed providers are bootstrapped and rotated from manifest credential
 sources when no gateway refresh state exists. Later launches reuse gateway-owned

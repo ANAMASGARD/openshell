@@ -159,7 +159,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --wake)
             [[ $# -ge 2 && -n "$2" ]] || fail "--wake requires a sandbox name"
-            [[ "$WAKE" == 0 ]] || fail "specify --wake only once"
             WAKE=1
             SANDBOX_NAME_OVERRIDE="$2"
             shift 2

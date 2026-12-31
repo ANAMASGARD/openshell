@@ -12,15 +12,7 @@ WAKE_FIFO="$STATE_DIR/wake.fifo"
 # a stale pipe left by a supervisor that was killed.
 if [[ "${1:-}" == wake ]]; then
     shift
-    usage="Usage: bash supervisor.sh wake"
-    if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
-        echo "$usage"
-        echo "Request one immediate cycle from a running watch-mode agent."
-        exit 0
-    elif [[ $# -ne 0 ]]; then
-        echo "$usage" >&2
-        exit 2
-    fi
+    [[ $# -eq 0 ]] || { echo "Usage: bash supervisor.sh wake" >&2; exit 2; }
     exec node - "$WAKE_FIFO" <<'NODE'
 const fs = require("fs");
 const { O_WRONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
@@ -175,13 +167,12 @@ state_record_json() {
             --arg run_mode "$RUN_MODE" \
             --argjson cycle "$cycle" \
             --arg trigger "$trigger" \
-            --argjson wake_requests "$wake_requests" \
             --arg supervisor_state "$supervisor_state" \
             --arg harness_status "$harness_status" \
             --argjson result "$result_json" \
             '{schema_version:1, recorded_at:$recorded_at, agent_id:$agent_id,
               harness:$harness, run_mode:$run_mode, cycle:$cycle, trigger:$trigger,
-              wake_requests:$wake_requests, supervisor_state:$supervisor_state,
+              supervisor_state:$supervisor_state,
               harness_exit_code:(if $harness_status == "" then null else ($harness_status | tonumber) end),
               result:$result}'
         return
@@ -190,7 +181,7 @@ state_record_json() {
 import json
 import sys
 
-recorded_at, agent_id, harness, run_mode, cycle, trigger, wake_requests, state, harness_status, result = sys.argv[1:]
+recorded_at, agent_id, harness, run_mode, cycle, trigger, state, harness_status, result = sys.argv[1:]
 print(json.dumps({
     "schema_version": 1,
     "recorded_at": recorded_at,
@@ -199,13 +190,12 @@ print(json.dumps({
     "run_mode": run_mode,
     "cycle": int(cycle),
     "trigger": trigger,
-    "wake_requests": int(wake_requests),
     "supervisor_state": state,
     "harness_exit_code": int(harness_status) if harness_status else None,
     "result": json.loads(result),
 }, separators=(",", ":")))
 ' "$recorded_at" "${OPENSHELL_AGENT_ID:-unknown}" "$OPENSHELL_AGENT_HARNESS" \
-        "$RUN_MODE" "$cycle" "$trigger" "$wake_requests" "$supervisor_state" "$harness_status" "$result_json"
+        "$RUN_MODE" "$cycle" "$trigger" "$supervisor_state" "$harness_status" "$result_json"
 }
 
 persist_state() {
@@ -282,7 +272,6 @@ sleep_with_heartbeat() {
     local remaining="$total_seconds"
 
     trigger="${3:-schedule}"
-    wake_requests=0
     while [[ "$remaining" -gt 0 ]]; do
         local chunk="$remaining"
         if [[ "$HEARTBEAT_SECONDS" -gt 0 && "$chunk" -gt "$HEARTBEAT_SECONDS" ]]; then
@@ -292,19 +281,10 @@ sleep_with_heartbeat() {
         if [[ "$wake_enabled" == false ]]; then
             sleep "$chunk"
         elif IFS= read -r -u 9 -t "$chunk" _; then
-            # Each request is one newline. Count the whole burst as one cycle.
-            wake_requests=1
-            while IFS= read -r -u 9 -t 0 _; do
-                IFS= read -r -u 9 -n 1 _
-                wake_requests=$((wake_requests + 1))
-            done
+            # Coalesce queued requests into this one cycle.
+            while IFS= read -r -u 9 -t 0.1 _; do :; done
             trigger=wake
             return
-        elif [[ $? -le 128 ]]; then
-            echo "openshell-agent: wake read failed, continuing scheduled polling" >&2
-            exec 9>&-
-            wake_enabled=false
-            sleep "$chunk"
         fi
         remaining=$((remaining - chunk))
 
@@ -385,7 +365,6 @@ run_cycle() {
 }
 
 trigger=once
-wake_requests=0
 wake_enabled=false
 if [[ "$RUN_MODE" == watch ]]; then
     trigger=startup

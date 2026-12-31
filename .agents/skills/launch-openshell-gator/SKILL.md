@@ -363,21 +363,15 @@ CODEX_MODEL=gpt-5.6-sol \
 ## Wake a watcher
 
 When the operator asks for an immediate recheck, confirm the gateway and
-existing watcher name as above. For a watcher running payload 38 or later,
-use the following command without a prompt or launch options.
+existing watcher name as above, then run:
 
 ```shell
 ./.agents/agents/gator/run.sh --gateway "$gateway_name" --wake "$sandbox_name"
 ```
 
-Wake ends a sleep or queues one follow-up after the active cycle. Repeated
-requests during that cycle share the follow-up. A terminal result still
-stops the watcher. Keep the same assignment, providers and review limits.
-Check `trigger` in `status.json` or `history.jsonl` for `wake` and read
-`wake_requests` to see how many requests started the cycle. Automatic
-cycles use `startup`, `schedule` or `retry`. If the supervisor reports
-`wake disabled`, scheduled polling continues. Report unavailable wake
-support to the operator before any restart.
+Report unavailable wake support to the operator before any restart. See
+[Runtime Modes](../../../scripts/agents/README.md#runtime-modes) for wake
+behavior and status fields.
 
 ## Monitoring
 
