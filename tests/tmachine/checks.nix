@@ -139,6 +139,21 @@ in
             environment = "identity";
             inherit additions;
           };
+      # Composition only: both deployments consume the same explicit fixture.
+      sharedPostgres = preset [ "postgres" ] [ "ha" "session-migration" ];
+      deployment = env: env.deployments.openshell-k3s;
+      values =
+        additions:
+        lib.mapAttrsToList (_: path: builtins.baseNameOf path) (
+          lib.filterAttrs (key: _: lib.hasPrefix "openshell_k3s_values_" key)
+            (deployment (select additions)).inputs
+        );
+      pushedListener = select [
+        "app-listener-tls"
+        "app-listener"
+        "listener-pool"
+        "config-push"
+      ];
       hookOnly =
         value:
         preset
@@ -461,6 +476,41 @@ in
       "spire-node-local"
     ];
     assert (select [ "workloads" ]).disk.drvPath == (select [ ]).disk.drvPath;
+    assert (select [ "ha" ]).disk.drvPath == (select [ ]).disk.drvPath;
+    assert (deployment (select [ "ha" ])).vars.openshell_k3s_tls == "true";
+    assert sharedPostgres.disk.drvPath == (select [ "postgres" ]).disk.drvPath;
+    assert lib.hasSuffix "k3s-values-ha.yaml"
+      (deployment sharedPostgres).inputs.openshell_k3s_values_00;
+    assert lib.hasSuffix "k3s-values-session-migration.yaml"
+      (deployment sharedPostgres).inputs.openshell_k3s_values_03;
+    assert
+      (deployment pushedListener).vars.openshell_test_env_OPENSHELL_TEST_APP_LISTENER_TOPOLOGY
+      == "shared";
+    assert lib.hasSuffix "k3s-values-config-push.yaml"
+      (deployment pushedListener).inputs.openshell_k3s_values_02;
+    assert values [ "agent-sandbox-v1" ] == [ "k3s-values-sandbox-node-selector.yaml" ];
+    assert values [ "middleware-http-hooks" ] == [ ];
+    assert
+      values [
+        "autoscaling"
+        "postgres"
+        "config-push"
+      ] == [
+        "values-keda.yaml"
+        "values-keda-e2e.yaml"
+        "k3s-values-config-push.yaml"
+      ];
+    assert
+      values [
+        "envoy"
+        "app-listener-tls"
+        "config-push"
+        "service-router-envoy"
+      ] == [
+        "k3s-values-app-listener.yaml"
+        "k3s-values-config-push.yaml"
+        "k3s-values-service-router-envoy.yaml"
+      ];
     assert (select [ "workloads" ]).images != (select [ ]).images;
     assert (select [ "workloads" ]).images.inputs ? openshell_workload_e2e_make;
     assert (select [ "mcp-conformance" ]).install.inputs ? mcp_conformance_runner;

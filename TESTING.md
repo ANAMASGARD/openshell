@@ -29,7 +29,7 @@ follow the [conformance walkthrough](tests/suites/conformance/README.md#running-
   `features` and an installer. For `run --matrix`, pass `--environment`
   and repeat `--feature` for each addition in row order.
   CI runs conformance with both dedicated supervisors (`k3s`) and a shared
-  supervisor (`k3s-shared-supervisor`) using the same runner you can use locally.
+  supervisor (`shared-supervisor`) using the same runner you can use locally.
 
 The contract between a test and its environment is a set of environment
 variables. Any environment that satisfies that contract can run the test,
@@ -47,6 +47,10 @@ regardless of how it was provisioned.
 | State survives a disruption the runner applies between `seed` and `verify` | [Continuity](tests/suites/continuity/README.md) |
 | The test itself changes shared settings or disrupts a service | [Destructive](tests/suites/destructive/README.md) |
 | A real tool doing a realistic task, such as a build with `make` | [Workloads feature package](tests/suites/features/workloads/README.md) |
+
+When adding a [CI matrix](tests/suites/ci-matrix.yaml) row, see
+[How to read a matrix row](tests/tmachine/README.md#how-to-read-a-matrix-row)
+to choose the environment, features and installer for your suite.
 
 ### Sharing a gateway
 
@@ -212,8 +216,8 @@ have their own `test:*` tasks in `tasks/test.toml`.
 
 ## Logging tests
 
-Logging compatibility runs in `drivers/kubernetes/logging` with the `k3s` and
-`k3s-shared-supervisor` installers. The destructive
+Logging compatibility runs in `drivers/kubernetes/logging` with and without
+the `shared-supervisor` feature. The destructive
 `destructive/kubernetes-logging` suite checks history and cursor retention
 across gateway/supervisor restarts and mirror recovery after replacement.
 

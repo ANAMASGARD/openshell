@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
-{ pkgs, tmachineLib, ... }:
+{
+  pkgs,
+  shared ? false,
+  tmachineLib,
+  ...
+}:
 let
   inherit (tmachineLib) image;
   envoyGatewayManifest = pkgs.fetchurl {
@@ -34,6 +39,12 @@ in
 {
   name = "envoy";
   k3s = {
+    deployment = {
+      tls = true;
+      values = map tmachineLib.fixtureValues (
+        [ "app-listener" ] ++ pkgs.lib.optional shared "app-listener-shared"
+      );
+    };
     airgapImages = envoyGatewayImages;
     manifests = [ envoyGatewayManifest ];
     namespace = "envoy-gateway-system";
