@@ -92,7 +92,7 @@ four shared hosts, scales gateways from one to two to three, and verifies that
 each gateway receives established sessions. It rolls the gateway Deployment
 with active local and peer relays, checks that terminating gateways wait for
 those streams, and verifies unchanged workload PIDs and data-plane Pod UIDs.
-The E2E matrix pairs `k3s-session-migration` with `ubuntu-k3s-postgres`,
+The E2E matrix pairs `k3s-session-migration` with `ubuntu-k3s+postgres`,
 which provides the external PostgreSQL fixture.
 
 ### Gateway metrics
@@ -152,7 +152,7 @@ on that installer to verify CA retirement after gateway restart and sandbox
 stop/start, requiring an upstream TLS `unknown_ca` alert rather than only a failed
 fetch, then restores the release's CA configuration.
 
-The `ubuntu-k3s-spire` environment stages pinned SPIRE charts
+The `spire` feature on `ubuntu-k3s` stages pinned SPIRE charts
 (`ci/values-spire-broker-stack.yaml`). The `k3s-spire` installer applies the `openshell.gateway.spiffe_broker`
 overlay (`ci/values-supervisor-spiffe.yaml`) over TLS, using Sandbox CR UID
 registrations and enforced Kubernetes authorization. Two suites run on it. The
@@ -170,11 +170,11 @@ bearer.
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite drivers/kubernetes/spire \
-  --environment ubuntu-k3s-spire --installer k3s-spire
+  --environment ubuntu-k3s --feature spire --installer k3s-spire
 
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-spire \
-  --environment ubuntu-k3s-spire --installer k3s-spire
+  --environment ubuntu-k3s --feature spire --installer k3s-spire
 ```
 
 Run the same `drivers/kubernetes/spire` suite with `--installer k3s-spire-dedicated`
@@ -240,7 +240,7 @@ and in-memory state:
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-shared-supervisor \
-  --environment ubuntu-k3s-postgres --installer k3s-shared-supervisor-ha
+  --environment ubuntu-k3s --feature postgres --installer k3s-shared-supervisor-ha
 ```
 
 The rendered gateway configuration and supervisor Pod template do not
@@ -628,7 +628,7 @@ offline tmachine environment rather than reusing a developer cluster:
 ```shell
 nix run .#openshell-test-runner -- run --matrix tests/suites/ci-matrix.yaml \
   --suite destructive/kubernetes-autoscaling \
-  --environment ubuntu-k3s-autoscaling --installer k3s-autoscaling
+  --environment ubuntu-k3s --feature autoscaling --feature postgres --installer k3s-autoscaling
 ```
 
 The environment provisions KEDA and Prometheus; the test creates real sandboxes

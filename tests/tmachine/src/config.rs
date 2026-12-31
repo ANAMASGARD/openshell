@@ -16,9 +16,10 @@ pub struct Config {
 
 #[derive(Clone, Deserialize)]
 pub struct Environment {
-    /// Also names the flake attribute `tmachine-envs.<name>` that builds
-    /// the environment's boot files (see [`crate::EnvironmentDisk`]).
+    /// Declared environment name, independent of requested features.
     pub name: String,
+    #[serde(default)]
+    pub features: Vec<String>,
     /// Optional install-time Ansible hook for environment fixtures built from
     /// the commit under test (e.g., `middleware-http-hooks`).
     #[serde(default)]

@@ -7,6 +7,7 @@
   library,
   bases,
   environments,
+  resolve,
   features,
 }:
 {
@@ -117,18 +118,37 @@ in
       cluster = layers.applyFeature split targets.k3s;
       featureImages =
         feature: lib.concatMap (f: (layers.applyFeature f targets.k3s).images) (lib.flatten [ feature ]);
-      composed =
-        name: selected:
-        let
-          expected = library.mkEnvironment {
-            inherit name;
-            base = bases.ubuntu-k3s;
-            features = selected;
+      select =
+        additions:
+        resolve {
+          environment = "ubuntu-k3s";
+          inherit additions;
+        };
+      invalid = additions: !(builtins.tryEval (select additions).disk.drvPath).success;
+      preset =
+        defaults: additions:
+        library.mkResolver
+          {
+            inherit bases features;
+            environments.identity = {
+              base = "ubuntu-k3s";
+              features = defaults;
+            };
+          }
+          {
+            environment = "identity";
+            inherit additions;
           };
-        in
-        lib.assertMsg (
-          environments.${name}.drvPath == expected.disk.drvPath
-        ) "tmachine-layers: wrong fixtures in ${name}";
+      hookOnly =
+        value:
+        preset
+          [
+            {
+              name = "fixture";
+              install.vars.fixture = value;
+            }
+          ]
+          [ ];
       # The library alone, as another repository uses it.
       consumer = library.mkEnvironment {
         name = "consumer";
@@ -208,6 +228,7 @@ in
         base = bases.ubuntu-k3s;
         features = [
           features.otlp
+          features.keycloak
           features.oidc
         ];
       };
@@ -385,31 +406,64 @@ in
         features.openbao
         features.autoscaling
       ];
-    assert composed "ubuntu-k3s-envoy" [
-      features.envoy
-      features.app-listener-tls
-    ];
-    assert composed "ubuntu-k3s-spire-additional-ca" [
-      features.spire
-      features.additional-ca
-    ];
-    assert composed "ubuntu-k3s-spire-node-local" [
-      features.spire-node-local
-      features.postgres
-    ];
-    assert composed "ubuntu-k3s-autoscaling" [
-      features.autoscaling
-      features.postgres
-    ];
+    # Distinct requests can share the same disk and hooks.
     assert
-      environments.ubuntu-k3s-spire-node-local.drvPath != (library.mkEnvironment {
-        name = "ubuntu-k3s-spire-node-local";
-        base = bases.ubuntu-k3s;
-        features = [
-          features.spire
-          features.postgres
+      let
+        named = preset [ "spire" ] [ "additional-ca" ];
+        explicit = select [
+          "spire"
+          "additional-ca"
         ];
-      }).disk.drvPath;
+      in
+      named.name == "identity"
+      && explicit.name == "ubuntu-k3s"
+      && removeAttrs named [ "name" ] == removeAttrs explicit [ "name" ];
+    assert
+      (preset [ features.spire ] [ "additional-ca" ]).disk.drvPath == (select [
+        "spire"
+        "additional-ca"
+      ]).disk.drvPath;
+    assert (preset [ features.envoy ] [ ]).disk.drvPath == (select [ "envoy" ]).disk.drvPath;
+    # The caller selects independent fixtures. Each one contributes media.
+    assert builtins.all
+      (
+        pair:
+        (select pair).disk.drvPath != (select [ (builtins.head pair) ]).disk.drvPath
+        && (select pair).disk.drvPath != (select [ (lib.last pair) ]).disk.drvPath
+      )
+      [
+        [
+          "envoy"
+          "app-listener-tls"
+        ]
+        [
+          "autoscaling"
+          "postgres"
+        ]
+        [
+          "spire-node-local"
+          "postgres"
+        ]
+        [
+          "keycloak"
+          "oidc"
+        ]
+      ];
+    assert (select [ "spire" ]).disk.drvPath != (select [ "spire-node-local" ]).disk.drvPath;
+    assert (hookOnly "a").disk.drvPath == (hookOnly "b").disk.drvPath;
+    assert (hookOnly "a").install != (hookOnly "b").install;
+    assert invalid [
+      "keycloak"
+      "keycloak"
+    ];
+    assert invalid [
+      "spire"
+      "spire-node-local"
+    ];
+    assert (select [ "workloads" ]).disk.drvPath == (select [ ]).disk.drvPath;
+    assert (select [ "workloads" ]).images != (select [ ]).images;
+    assert (select [ "workloads" ]).images.inputs ? openshell_workload_e2e_make;
+    assert (select [ "mcp-conformance" ]).install.inputs ? mcp_conformance_runner;
     assert expect features.corporate-proxy "docker" true;
     assert expect features.corporate-proxy "podman" true;
     # Two features setting the same chart value fail instead of one silently
@@ -464,11 +518,16 @@ in
           imports = [ tmachineModule ];
           perSystem.tmachine = {
             inherit environments;
+            features.consumer-file = consumerFile;
             installers = [ "binaries" ];
             runner.runtimeEnv = guest.env;
           };
         };
       consumer = consumerWith {
+        ubuntu-docker-rootful = {
+          base = "ubuntu-docker-rootful";
+          features = [ "additional-ca" ];
+        };
         docker = {
           base = "ubuntu-docker-rootful";
           features = [
@@ -483,6 +542,11 @@ in
         };
       };
       envs = consumer.legacyPackages.${system}.tmachine-envs;
+      withCa = library.mkEnvironment {
+        name = "with-ca";
+        base = bases.ubuntu-docker-rootful;
+        features = [ features.additional-ca ];
+      };
       # A feature on a runtime it doesn't run on fails evaluation.
       rejected =
         (builtins.tryEval
@@ -495,6 +559,12 @@ in
         ).success;
     in
     assert pkgs.lib.assertMsg (!rejected) "tmachine-flake-module: otlp on Docker should fail";
+    assert envs.ubuntu-docker-rootful.drvPath == withCa.disk.drvPath;
+    assert
+      (consumer.legacyPackages.${system}.tmachine-select {
+        environment = "ubuntu-docker-rootful";
+        additions = [ "consumer-file" ];
+      }).disk.drvPath == envs.docker.drvPath;
     pkgs.writeText "tmachine-flake-module-check" ''
       docker: ${builtins.unsafeDiscardStringContext envs.docker.drvPath}
       podman: ${builtins.unsafeDiscardStringContext envs.podman.drvPath}
