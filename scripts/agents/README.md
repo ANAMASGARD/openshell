@@ -169,6 +169,24 @@ as each cycle can reconcile from that state.
 Use `--once` or `--watch` to override the manifest default. Use
 `--poll-interval <seconds>` to override the watch sleep interval.
 
+To request an immediate cycle in an existing watcher, use either command.
+
+```shell
+./scripts/agents/run.sh --agent gator --gateway dev --wake gtr-pr-1234-watch
+openshell --gateway dev sandbox exec gtr-pr-1234-watch --no-tty --no-login-shell -- \
+  bash /etc/openshell/agent-payload/runtime/supervisor.sh wake </dev/null
+```
+
+Wake requires agent payloads that include it (Gator 38 or later). It skips
+the remaining poll or retry delay. Requests during an active cycle queue one
+follow-up unless that cycle returns a terminal result. The supervisor reuses
+the original prompt. If it cannot open the wake pipe, it logs
+`wake disabled` and continues scheduled polling. For a custom state
+directory, pass the same `OPENSHELL_AGENT_STATE_DIR` with `sandbox exec --env`.
+
+`trigger` in `status.json` and `history.jsonl` is `startup`, `schedule`,
+`retry`, `wake`, or `once` for one-shot runs, which refuse wakes.
+
 Refresh-backed providers are bootstrapped and rotated from manifest credential
 sources when no gateway refresh state exists. Later launches reuse gateway-owned
 refresh material. An App launch retries an incomplete or transiently failed

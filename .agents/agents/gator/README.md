@@ -30,6 +30,19 @@ but task-only or supervision-setting changes reuse identical tooling build
 inputs. Docker and Podman builds use the gateway's engine; an explicit
 `CONTAINER_ENGINE` must match it.
 
+## Wake a watcher
+
+After pushing a fix or clearing a blocker, ask the running watcher to check
+again:
+
+```shell
+./.agents/agents/gator/run.sh --gateway docker-dev --wake gtr-pr-1234-watch
+```
+
+The same-SHA guard and review budgets still apply. See
+[Runtime Modes](../../../scripts/agents/README.md#runtime-modes) for wake
+behavior and status fields.
+
 ## Kubernetes image delivery
 
 The launcher discovers the compute driver from the selected gateway. It does

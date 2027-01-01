@@ -27,6 +27,43 @@ exit 77
 SH
 chmod +x "$tmp/bin/openshell" "$tmp/bin/docker"
 
+# Wake must only exec in the named sandbox, even when launch defaults exist.
+cat > "$tmp/bin/wake-cli" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$WAKE_CALLS"
+cat >> "$WAKE_CALLS.stdin"
+exit "${WAKE_EXIT:-0}"
+SH
+chmod +x "$tmp/bin/wake-cli"
+wake_gator() {
+    OPENSHELL_BIN="$tmp/bin/wake-cli" WAKE_CALLS="$tmp/wake.calls" \
+        GATOR_SANDBOX_NAME=other GATOR_GATEWAY=default \
+        "$SCRIPT_DIR/../../.agents/agents/gator/run.sh" "$@"
+}
+wake_gator --gateway dev --wake gtr-pr-1234-watch
+[[ "$(cat "$tmp/wake.calls")" == '--gateway dev sandbox exec gtr-pr-1234-watch --no-tty --no-login-shell -- bash /etc/openshell/agent-payload/runtime/supervisor.sh wake' ]]
+status=0
+WAKE_EXIT=42 wake_gator --wake watcher || status=$?
+[[ "$status" == 42 ]]
+grep -q '^--gateway default sandbox exec watcher ' "$tmp/wake.calls"
+reject_wake() {
+    if wake_gator "$@" > "$tmp/wake.log" 2>&1; then
+        echo "unexpectedly accepted $*" >&2
+        exit 1
+    fi
+}
+reject_wake --wake
+reject_wake --wake 'invalid/name'
+reject_wake --wake watcher 'replacement assignment'
+reject_wake --name another --wake watcher
+[[ "$(wc -l < "$tmp/wake.calls")" -eq 2 ]]
+# Wake must leave the caller's input for later loop iterations.
+printf 'first\nsecond\n' > "$tmp/names"
+while IFS= read -r name; do wake_gator --wake "$name"; done < "$tmp/names"
+grep -q ' sandbox exec second ' "$tmp/wake.calls"
+[[ ! -s "$tmp/wake.calls.stdin" ]]
+echo 'ok - wake only runs sandbox exec, propagates failures and rejects launch options'
+
 capture_build() {
     local label="$1" task="$2" mode="$3" interval="$4" status=0
     PATH="$tmp/bin:$PATH" OPENSHELL_BIN="$tmp/bin/openshell" \

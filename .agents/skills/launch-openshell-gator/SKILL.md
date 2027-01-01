@@ -360,6 +360,19 @@ CODEX_MODEL=gpt-5.6-sol \
   "Review and monitor PR #${pr_number} through the gator-gate workflow. Scope this invocation only to PR #${pr_number}."
 ```
 
+## Wake a watcher
+
+When the operator asks for an immediate recheck, confirm the gateway and
+existing watcher name as above, then run:
+
+```shell
+./.agents/agents/gator/run.sh --gateway "$gateway_name" --wake "$sandbox_name"
+```
+
+Report unavailable wake support to the operator before any restart. See
+[Runtime Modes](../../../scripts/agents/README.md#runtime-modes) for wake
+behavior and status fields.
+
 ## Monitoring
 
 ### Read The Launch Result
