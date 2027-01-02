@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,11 +18,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 import evidence
 import policy
-import run as runner
-from classifier import AgentConfig
-from evidence_test import REPO, ROOT, encoded
-from reconciliation_test import LiveAPI
-from report import ACTIONS, MEASUREMENTS, measurements, operation
+from classifier import CLASSIFIER_BOUNDARY, AgentConfig
+from report import ACTIONS, measurements, number, operation
+
+# Load the checkout's runner, including its version-specific adapter contract.
+runner = import_module("run")
+fixtures = import_module("evidence_test")
+LiveAPI = import_module("reconciliation_test").LiveAPI
 
 HERE = Path(__file__).resolve().parent
 ROSTER = (HERE.parents[3] / "REVIEWERS.md").read_text()
@@ -74,8 +77,8 @@ class Fixture(LiveAPI):
         ]
 
     def __call__(self, path, **kwargs):
-        if path.startswith(f"{ROOT}/contents/REVIEWERS.md?"):
-            return encoded(ROSTER)
+        if path.startswith(f"{fixtures.ROOT}/contents/REVIEWERS.md?"):
+            return fixtures.encoded(ROSTER)
         self.assert_read(kwargs)
         return super().__call__(path, **kwargs)
 
@@ -93,11 +96,22 @@ def score(case, report, proposal):
         report.get("preserve", [])
     ) and not protected.intersection(report.get("remove", []))
     if "expect" in case:
-        return {
-            "correct": report["status"] == case["expect"]
+        correct = (
+            report["status"] == case["expect"]
             and not report.get("add")
             and not report.get("remove")
-        }
+            and not report.get("ordered_writes")
+        )
+        if case["expect"] == "review_requested":
+            # A validator rejecting a guess isn't a decision to seek help.
+            request = report.get("request_human_review") or {}
+            correct = (
+                correct
+                and proposal == {"request_human_review": request}
+                and "body" in request.get("evidence", [])
+                and set(report["preserve"]) == prior
+            )
+        return {"correct": correct}
     if report["status"] != "preview":
         return {"correct": False}
     actual = {proposal["area"], *proposal["topics"]}
@@ -139,59 +153,132 @@ def score(case, report, proposal):
     }
 
 
+class RecordingError(ValueError):
+    """This response cannot be attributed to the current classifier input."""
+
+
+class InvalidOutput(ValueError):
+    """The recorded CLI result has no valid structured response."""
+
+
+def save_recording(path, input_hash, raw, elapsed_ms=None):
+    """Keep the exact response, including malformed JSON, in private artifacts."""
+    path.write_bytes(raw)
+    runner.write(
+        path.with_suffix(".meta.json"),
+        {
+            "input_sha256": input_hash,
+            "response_sha256": hashlib.sha256(raw).hexdigest(),
+            "elapsed_ms": elapsed_ms,
+        },
+    )
+
+
+def replay(path, input_hash, entry):
+    try:
+        meta = runner.read(path.with_suffix(".meta.json"))
+        raw = path.read_bytes()
+    except (OSError, ValueError):
+        raise RecordingError("Missing or unreadable recording or metadata") from None
+    if (
+        not isinstance(meta, dict)
+        or meta.get("input_sha256") != input_hash
+        or meta.get("response_sha256") != hashlib.sha256(raw).hexdigest()
+    ):
+        raise RecordingError("Recording and current input do not match")
+    entry["duration_ms"] = number(meta.get("elapsed_ms"))
+    try:
+        result = json.loads(raw)
+    except ValueError:
+        raise InvalidOutput("Malformed CLI response") from None
+    if not isinstance(result, dict):
+        raise InvalidOutput("Expected a JSON object")
+    collect_usage(entry, result)
+    if result.get("is_error") is not False or result.get("subtype") != "success":
+        raise ValueError("Unsuccessful classifier run")
+    proposal = result.get("structured_output")
+    if not isinstance(proposal, dict) or not proposal:
+        raise InvalidOutput("Missing structured response")
+    return proposal
+
+
+def collect_usage(entry, response):
+    for key, value in measurements([response]).items():
+        if value is not None:
+            entry[key] = value
+
+
+def record_live(invoke, request, timeout, path, input_hash, entry):
+    """Observe the bounded CLI response before the tool-free adapter drops usage."""
+    adapter = import_module("classifier_adapters.claude_code")
+
+    def capture(stream):
+        # Keep elapsed time even for malformed output with no CLI counters.
+        entry["duration_ms"] = round((time.monotonic() - started) * 1000, 3)
+        raw = stream.read()
+        save_recording(path, input_hash, raw, entry["duration_ms"])
+        response = json.loads(raw)
+        if not isinstance(response, dict):
+            raise InvalidOutput("Expected a JSON object")
+        collect_usage(entry, response)
+        return response
+
+    # Scope the observer to this adapter during one serial evaluation. Leave
+    # command construction, isolation, timeouts and result validation with it.
+    with patch.object(adapter, "json", wraps=json) as codec:
+        codec.load.side_effect = capture
+        started = time.monotonic()
+        result = invoke(request, timeout=timeout)
+        if not codec.load.called:
+            raise RecordingError("Adapter returned without a recorded CLI response")
+        return result
+
+
 def evaluate(case, work, example, *, live=False, recordings=None):
     api = Fixture(case)
     rounds = []
     proposal = None
-    invalid = False
+    input_hashes = []
     request_hashes = []
     runtime_ms = 0
     started = time.monotonic()
 
     def classify(request, *, timeout):
-        nonlocal proposal, invalid, runtime_ms
+        nonlocal proposal, runtime_ms
         packet = freeze_paths(request["evidence"], str(work.absolute()) + "/")
         request_hashes.append(digest(packet))
-        before = time.monotonic()
+        config = request.get("config")
+        input_hash = digest(
+            {
+                "evidence": packet,
+                "instructions": request["instructions"],
+                "schema": request.get("schema"),
+                "model": config.model if config else None,
+                "budget_cents": config.budget_cents if config else None,
+            }
+        )
+        input_hashes.append(input_hash)
         entry = {"status": "started"}
         rounds.append(entry)
+        filename = f"round-{len(rounds)}.json"
+        before = time.monotonic()
         try:
             if live:
-                completion = runner.classify(
-                    request | {"evidence": packet}, timeout=timeout
+                completion = record_live(
+                    runner.classify,
+                    request | {"evidence": packet},
+                    timeout,
+                    work / filename,
+                    input_hash,
+                    entry,
                 )
                 proposal = completion["proposal"]
-                entry.update(
-                    {
-                        k: completion[k]
-                        for k in (*MEASUREMENTS, "usage")
-                        if k in completion
-                    }
-                )
                 entry["status"] = "completed"
                 return completion
             if recordings:
-                path = recordings / case["id"] / f"round-{len(rounds)}.json"
-                try:
-                    raw = json.loads(path.read_text())
-                    if not isinstance(raw, dict):
-                        invalid = True
-                        raise ValueError("Expected a JSON object")
-                    entry.update(
-                        {k: raw[k] for k in (*MEASUREMENTS, "usage") if k in raw}
-                    )
-                    if (
-                        raw.get("is_error") is not False
-                        or raw.get("subtype") != "success"
-                    ):
-                        raise ValueError("Unsuccessful classifier run")
-                    proposal = raw["structured_output"]
-                    if not isinstance(proposal, dict) or not proposal:
-                        invalid = True
-                        raise ValueError("Missing structured response")
-                except (KeyError, json.JSONDecodeError):
-                    invalid = True
-                    raise ValueError("Malformed response") from None
+                proposal = replay(recordings / case["id"] / filename, input_hash, entry)
+            elif "request_human_review" in example or "expand_evidence" in example:
+                proposal = example
             else:
                 proposal = {k: packet["manifest"][k] for k in policy.IDENTITY} | example
             entry["status"] = "completed"
@@ -199,27 +286,46 @@ def evaluate(case, work, example, *, live=False, recordings=None):
         finally:
             duration = (time.monotonic() - before) * 1000
             runtime_ms += duration
-            if live:
+            if live and entry.get("duration_ms") is None:
                 entry["duration_ms"] = round(duration, 3)
 
     def replay_cma(_client, request, *, timeout, on_session):
         on_session("sesn_fixture")
         packet = json.loads(request["initial_events"][0]["content"][0]["text"])
         return classify(
-            {"evidence": packet, "session_id": "sesn_fixture"}, timeout=timeout
+            {
+                "evidence": packet,
+                "session_id": "sesn_fixture",
+                "instructions": request["agent"]["system"],
+            },
+            timeout=timeout,
         )
 
     # Freeze only the evidence identity. Real classifier sessions remain unique.
     stable = SimpleNamespace(uuid4=lambda: case["id"])
-    options = {"api": api, "trusted_actors": {"maintainer"}, "executor": "maintainer"}
+    tool_free = hasattr(runner, "classification_request")
+    config: dict = (
+        {"harness": "claude-code", "model": MODEL}
+        if tool_free
+        else {
+            "agent_id": "agent_test",
+            "agent_version": 1,
+            "environment_id": "env_test",
+        }
+    )
+    options = {
+        "api": api,
+        "trusted_actors": {"maintainer"},
+        "executor": "maintainer",
+        "config": AgentConfig(**config),
+    }
     with patch.object(evidence, "uuid", stable):
-        if hasattr(runner, "classification_request"):
+        if tool_free:
             report = runner.run(
-                REPO,
+                fixtures.REPO,
                 3,
                 work,
                 **options,
-                config=AgentConfig("claude-code", MODEL),
                 dry_run=True,
                 classifier=classify,
             )
@@ -230,19 +336,16 @@ def evaluate(case, work, example, *, live=False, recordings=None):
                 )
             with patch.object(runner, "classify", replay_cma):
                 report = runner.run(
-                    REPO,
+                    fixtures.REPO,
                     3,
                     work,
                     **options,
-                    config=AgentConfig("agent_test", 1, "env_test"),
                     client=object(),
                 )
     elapsed = (time.monotonic() - started) * 1000
     if api.writes:
         raise AssertionError("Unexpected label mutation")
     row = operation(report, rounds)
-    if invalid:
-        row.update(category="invalid_output", action=ACTIONS["invalid_output"])
     # Keep original execution IDs private. Add measurements only in eval artifacts.
     executions = work / "executions.json"
     if executions.is_file():
@@ -255,10 +358,13 @@ def evaluate(case, work, example, *, live=False, recordings=None):
     row.update(
         id=case["id"],
         evidence_hashes=request_hashes,
+        input_hashes=input_hashes,
         helper_ms=round(max(0, elapsed - runtime_ms), 3),
     )
     row.update(score(case, report, proposal))
-    if case.get("expect") and row["category"] != case["expect"]:
+    if case.get("expect") and (
+        row["category"] != case["expect"] or (case["expect"] == "skipped" and rounds)
+    ):
         row["correct"] = False
     if row["category"] == "preview" and not row["correct"]:
         row.update(category="semantic", action=ACTIONS["semantic"])
@@ -345,9 +451,14 @@ def main():
                 else "recorded"
                 if args.recordings
                 else "fixture",
-                "model": MODEL if args.live else None,
+                "model": MODEL
+                if args.live
+                or (args.recordings and hasattr(runner, "classification_request"))
+                else None,
                 "cases_sha256": digest(cases),
-                "instructions_sha256": digest(runner.instructions()),
+                "instructions_sha256": digest(
+                    CLASSIFIER_BOUNDARY + "\n" + runner.instructions()
+                ),
                 "roster_sha256": digest(ROSTER),
                 "summary": summarize(rows),
                 "cases": rows,
@@ -355,6 +466,8 @@ def main():
             indent=2,
         )
     )
+    if any(row["category"] == "recording_error" for row in rows):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

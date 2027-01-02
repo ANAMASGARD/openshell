@@ -19,6 +19,7 @@ ACTIONS = {
     "prerequisite": "Check the roster, evidence and label definitions before retrying.",
     "api": "Inspect the provider response and rate limit in the private artifact.",
     "runtime": "Check the failed execution stage and runner logs.",
+    "recording_error": "Check the original input and response hashes before replay.",
     "invalid_output": "Inspect the saved classifier response and result contract.",
     "review_requested": "Check the human review record before classifying again.",
     "interrupted": "Check the last started session before creating another.",
@@ -64,6 +65,26 @@ def operation(report, rounds, *, workflow=None, run_id=None):
         category = "prerequisite"
     elif any(e.get("type") == "GitHubError" or number(e.get("status")) for e in errors):
         category = "api"
+    elif any(e.get("type") == "RecordingError" for e in errors):
+        category = "recording_error"
+    elif any(
+        e.get("type") == "InvalidOutput"
+        or (
+            e.get("type") == "ClassifierError"
+            and any(
+                marker in str(e.get("message", ""))
+                for marker in (
+                    "Classifier returned invalid JSON",
+                    "Classifier returned no structured proposal",
+                    "Classifier proposal is not a JSON object",
+                    "Classifier proposal must be a nonempty JSON object",
+                    "Classifier completed without a proposal",
+                )
+            )
+        )
+        for e in errors
+    ):
+        category = "invalid_output"
     elif status == "held" and any(
         isinstance(message, str)
         and message.startswith(
@@ -75,7 +96,18 @@ def operation(report, rounds, *, workflow=None, run_id=None):
                 "Topics must",
                 "Invalid desired topic",
                 "Substantive evidence",
+                "Each reason must",
+                "Reason references",
+                "Reasons must",
                 "Ambiguity must",
+                "Ambiguity requires",
+                "Invalid ambiguity",
+                "Removals must",
+                "Malformed removal",
+                "Removal requires",
+                "Invalid human review",
+                "Review requires",
+                "Review statements require",
             )
         )
         for message in report.get("diagnostics", [])

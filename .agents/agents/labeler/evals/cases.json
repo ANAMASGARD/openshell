@@ -56,7 +56,7 @@
     "source": 5151,
     "body": "Please migrate the affected SDK. The linked evidence is missing and the language is unknown.",
     "labels": ["state:accepted", "topic:sdk"],
-    "expect": "held"
+    "expect": "review_requested"
   },
   {
     "id": "completed",

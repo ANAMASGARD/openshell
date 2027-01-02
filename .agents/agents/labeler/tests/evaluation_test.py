@@ -2,15 +2,17 @@
 """Check preview-only scoring, controls, recovery signals and safe summaries."""
 
 import json
+import os
 import sys
 import tempfile
 import unittest
+from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evals"))
-import evaluate
-from report import operation
+evaluate = import_module("evaluate")
+operation = evaluate.operation
 
 CASES = {c["id"]: c for c in json.loads((evaluate.HERE / "cases.json").read_text())}
 EXAMPLES = json.loads((evaluate.HERE / "examples.json").read_text())
@@ -39,11 +41,12 @@ class EvaluationTests(unittest.TestCase):
         self.assertTrue(rows["evaluation"]["ambiguity_useful"])
         self.assertTrue(rows["migration"]["migration"])
         self.assertTrue(rows["python"]["preserved"])
-        self.assertEqual(rows["partial"]["category"], "held")
+        self.assertEqual(rows["partial"]["category"], "invalid_contract")
+        self.assertFalse(rows["partial"]["correct"])
         self.assertEqual(rows["jaeger"]["category"], "semantic")
         summary = evaluate.summarize(list(rows.values()))
         self.assertEqual(summary["valid_previews"], 7)
-        self.assertEqual(summary["correct"], 10)
+        self.assertEqual(summary["correct"], 9)
         self.assertEqual(summary["topic_recall"], round(12 / 13, 6))
         self.assertIsNone(summary["total_cost_usd"])
         self.assertEqual(summary["unmeasured_cost_cases"], 8)
@@ -67,7 +70,7 @@ class EvaluationTests(unittest.TestCase):
             self.run_case("migration", EXAMPLES["migration"] | {"removals": [removal]})[
                 "category"
             ],
-            "held",
+            "invalid_contract",
         )
 
     def test_multiple_alternatives_cannot_be_combined(self):
@@ -84,12 +87,182 @@ class EvaluationTests(unittest.TestCase):
         }
         self.assertFalse(evaluate.score(case, report, EXAMPLES["gateway"])["correct"])
 
+    def test_evidence_gap_cannot_reward_an_invalid_proposal(self):
+        example = EXAMPLES["partial"]
+        reason = example["reasons"][0] | {
+            "evidence": ["body"],
+            "labels": ["area:platform", "topic:sdk:go", "topic:sdk"],
+        }
+        for index, fields in enumerate(
+            (
+                {"reasons": [reason | {"reason": ""}]},
+                {
+                    "reasons": [
+                        reason | {"labels": [*reason["labels"], "topic:testing"]}
+                    ]
+                },
+                {
+                    "reasons": [reason],
+                    "removals": [
+                        {
+                            "label": "state:accepted",
+                            "evidence": ["body", "labels"],
+                            "reason": "Revoke acceptance",
+                        }
+                    ],
+                },
+                {"request_human_review": {}},
+            )
+        ):
+            proposal = fields if "request_human_review" in fields else example | fields
+            row = evaluate.evaluate(CASES["partial"], self.root / str(index), proposal)
+            self.assertFalse(row["correct"])
+            self.assertEqual(row["category"], "invalid_contract")
+
+    def test_review_credit_requires_preservation_and_cited_evidence(self):
+        case = CASES["partial"]
+        proposal = {
+            "request_human_review": {
+                "reason": "Language unknown",
+                "recommendation": "Ask the author",
+                "evidence": ["body"],
+            }
+        }
+        report = {"status": "review_requested", "preserve": case["labels"], **proposal}
+        self.assertTrue(evaluate.score(case, report, proposal)["correct"])
+        for change in (
+            {"status": "held"},
+            {"remove": ["state:accepted"]},
+            {"preserve": []},
+            {"request_human_review": {}},
+        ):
+            self.assertFalse(evaluate.score(case, report | change, proposal)["correct"])
+
+    def record(self, folder, name, raw):
+        row = evaluate.evaluate(
+            CASES[name], self.root / "original" / name, EXAMPLES[name]
+        )
+        path = folder / name / "round-1.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        evaluate.save_recording(path, row["input_hashes"][0], raw)
+        return path
+
+    def test_replay_rejects_different_evidence_instructions_and_response(self):
+        folder = self.root / "recordings"
+        case = CASES["mxc"]
+        missing = evaluate.evaluate(
+            case, self.root / "missing", None, recordings=folder
+        )
+        self.assertEqual(missing["category"], "recording_error")
+        response = {
+            "is_error": False,
+            "subtype": "success",
+            "total_cost_usd": 0.1,
+            "structured_output": EXAMPLES["mxc"]
+            | {
+                "schema_version": 1,
+                "snapshot_id": "mxc",
+                "repository": "Owner/Repo",
+                "kind": "issue",
+                "number": 3,
+            },
+        }
+        path = self.record(folder, "mxc", json.dumps(response).encode())
+        self.assertTrue(self.run_case("mxc", recordings=folder)["correct"])
+        changed = evaluate.evaluate(
+            case | {"body": "An unrelated issue"},
+            self.root / "changed",
+            None,
+            recordings=folder,
+        )
+        with patch.object(
+            evaluate.runner, "instructions", return_value="new instructions"
+        ):
+            other = evaluate.evaluate(
+                case, self.root / "instructions", None, recordings=folder
+            )
+        path.write_text("{}")
+        corrupt = evaluate.evaluate(
+            case, self.root / "corrupt", None, recordings=folder
+        )
+        for row in (changed, other, corrupt):
+            self.assertEqual(row["category"], "recording_error")
+            self.assertFalse(row["correct"])
+            self.assertIsNone(row["total_cost_usd"])
+
+    @unittest.skipUnless(
+        hasattr(evaluate.runner, "classification_request"),
+        "requires the tool-free labeler adapter",
+    )
+    def test_tool_free_usage_failures_and_review_round_trip(self):
+        cli = self.root / "claude"
+        cli.write_text("""#!/usr/bin/env python3
+import json, sys
+packet = json.load(sys.stdin)
+if packet["manifest"]["snapshot_id"] == "dns":
+    print("invalid JSON")
+else:
+    print(json.dumps({"is_error":False, "subtype":"success", "usage":{"input_tokens":45,"output_tokens":14}, "total_cost_usd":0.02, "duration_ms":100,
+        "structured_output":{"request_human_review":{"reason":"Language unknown","recommendation":"Confirm SDK","evidence":["body"]}}}))
+""")
+        cli.chmod(0o755)
+        with patch.dict(
+            os.environ,
+            {
+                "PATH": str(self.root) + os.pathsep + os.environ["PATH"],
+                "ANTHROPIC_API_KEY": "fixture",
+            },
+            clear=True,
+        ):
+            good = self.run_case("partial", live=True)
+            bad = self.run_case("dns", live=True)
+        self.assertTrue(good["correct"])
+        self.assertEqual(good["category"], "review_requested")
+        self.assertEqual(good["input_tokens"], 45)
+        self.assertEqual(good["total_cost_usd"], 0.02)
+        self.assertEqual(bad["category"], "invalid_output")
+        for original in (good, bad):
+            name = original["id"]
+            replay = evaluate.evaluate(
+                CASES[name], self.root / "replay" / name, None, recordings=self.root
+            )
+            for key in (
+                "category",
+                "correct",
+                "total_cost_usd",
+                "input_tokens",
+                "duration_ms",
+            ):
+                self.assertEqual(replay[key], original[key])
+
+    def test_operational_report_separates_malformed_output_from_timeouts(self):
+        for message, category in (
+            ("Classifier returned invalid JSON", "invalid_output"),
+            ("Classifier returned no structured proposal", "invalid_output"),
+            ("Classifier exceeded the execution deadline", "runtime"),
+        ):
+            report = {
+                "status": "error",
+                "stage": "classify",
+                "error": {"type": "ClassifierError", "message": message},
+            }
+            summary = operation(report, [{"status": "failed"}])
+            self.assertEqual(summary["category"], category)
+            self.assertNotIn(message, json.dumps(summary))
+        self.assertEqual(
+            operation(
+                {
+                    "status": "held",
+                    "diagnostics": ["Evidence expansion round limit reached"],
+                },
+                [],
+            )["category"],
+            "held",
+        )
+
     def test_recordings_keep_raw_failures_and_check_snapshot_identity(self):
         root = self.root / "recordings"
-        for name in ("dns", "python", "mxc"):
-            (root / name).mkdir(parents=True)
-        path = root / "dns/round-1.json"
-        path.write_text("{invalid")
+        path = self.record(root, "dns", b"{invalid")
         self.assertEqual(
             self.run_case("dns", recordings=root)["category"], "invalid_output"
         )
@@ -115,7 +288,7 @@ class EvaluationTests(unittest.TestCase):
                     "number": 3,
                 },
             }
-            (root / name / "round-1.json").write_text(json.dumps(response))
+            self.record(root, name, json.dumps(response).encode())
         wrong = self.run_case("python", recordings=root)
         self.assertEqual(wrong["category"], "invalid_contract")
         right = self.run_case("mxc", recordings=root)

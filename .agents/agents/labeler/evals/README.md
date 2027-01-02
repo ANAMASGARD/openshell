@@ -42,12 +42,15 @@ accuracy, micro-averaged topic precision and recall, exact final labels after
 migration, and preservation of unrelated and human labels on valid previews.
 An ambiguity is useful when the validated evidence distinguishes the chosen
 labels from another allowed outcome. A correct preview must meet all applicable
-criteria. Holds and skips are scored separately against their expected status
-and must plan no label changes.
+criteria. Lifecycle and acceptance skips must make zero classifier calls and
+plan no writes. For missing SDK evidence the expected response is a validated
+`request_human_review` citing the body, with all labels preserved. An arbitrary
+hold earns no credit. The review response needs the labeler contract from #6273.
 
-The offline baseline has 11 cases. There are seven valid previews, one
-evidence hold and three skips. Six previews match. The Jaeger example
-deliberately omits `topic:testing` to exercise semantic failure. Area accuracy
+Nine of the 11 offline examples meet expectations. Six of seven valid
+previews match and three items skip. Two intentional errors exercise the scorer.
+The Jaeger preview omits `topic:testing`. The partial SDK example invents a
+comment reference and fails contract validation. Area accuracy
 and preservation are 7/7, topic precision is 12/12, recall is 12/13 and exact
 migration is 6/7. The evaluation case supplies one useful ambiguity. Fixture
 tokens, runtime and price are unavailable. This tests the scorer.
@@ -59,27 +62,37 @@ single trial and its different inputs cannot establish a regression threshold.
 
 ## Compare model runs
 
-Use a new private artifact directory per trial. Retain raw responses, runner
-reports and evidence privately. They may contain sensitive content.
+Use a new private artifact directory for each trial. With the tool-free
+adapter from #6273 and its credentials, the following command runs **billable**
+previews using `claude-sonnet-4-5-20250929`. The managed-agent runner supports
+offline evaluation only.
 
 ```shell
 uv run --no-project python .agents/agents/labeler/evals/evaluate.py \
-  --recordings "$PRIVATE_RESPONSES" --artifacts "$NEW_TRIAL" > summary.json
+  --live --artifacts "$NEW_TRIAL" > summary.json
 ```
 
-Supply the original CLI JSON at `<case-id>/round-1.json`, then `round-2.json`
-for any expansion and so on. Use responses to the same evaluation packets.
-Keep `structured_output`, snapshot identity, `subtype`, `is_error`, `usage`,
-`total_cost_usd` and `duration_ms` as recorded. The evaluator never repairs a
-response. Missing counters produce `null`, including aggregate cost if any
-round lacks a price. Input, output, cache creation and cache reads are separate.
-Cost per valid or correct preview includes the cost of failed attempts.
+The evaluator captures each bounded CLI response before the adapter discards
+usage. Keep the raw responses, packets and reports private. Each case directory
+contains `round-N.json` and `round-N.meta.json` for each captured response,
+including malformed JSON. The metadata binds the response bytes to the exact
+evidence packet, instructions, schema, model and budget. To replay a trial
+offline, use the same checkout and supply the original artifact directory.
 
-When the checkout provides the tool-free Claude Code adapter, `--live` in
-place of `--recordings "$PRIVATE_RESPONSES"` runs **billable** previews with
-`claude-sonnet-4-5-20250929`. It requires the adapter's credentials and
-`--artifacts`. The managed-agent runner supports offline replay only. An adapter
-that drops usage still yields measured wall time and unknown cost.
+```shell
+uv run --no-project python .agents/agents/labeler/evals/evaluate.py \
+  --recordings "$NEW_TRIAL" --artifacts "$REPLAY_DIR" > replay.json
+```
+
+Missing or mismatched files produce `recording_error` and a nonzero exit after
+the summary. Never regenerate metadata for an old answer. A command that
+exits before returning a response has no recording. Keep its original execution
+report for diagnosis.
+
+Missing counters produce `null`, including aggregate cost if any round lacks
+a price. Input, output, cache creation and cache reads are separate. Cost per
+valid or correct preview includes failed attempts. When CLI duration is absent,
+use the elapsed time recorded during the original invocation.
 
 Repeat trials with the same hashes for cases, roster and delivered evidence.
 Keep the model, instructions, budget, concurrency and cache conditions fixed
@@ -99,6 +112,9 @@ Pass the workflow filename, numeric run ID and saved runner report or a
 `preview.json` or `applied.json` artifact. The reporter reads adjacent
 `executions.json` when present. It emits only selected fields, including the
 failed round, stage, retry time when provided and whether a write was uncertain.
-It never retries, posts a comment or prints evidence, session IDs or error text.
+Malformed classifier JSON is `invalid_output`. A structured proposal rejected
+by the validator is `invalid_contract`. A timeout is a runtime failure. The
+reporter never retries, posts a comment or prints evidence, session IDs or
+error text.
 For partial writes, compare live GitHub state with the private artifact before
 preparing another run.
