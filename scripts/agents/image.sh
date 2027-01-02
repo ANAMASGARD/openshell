@@ -114,3 +114,31 @@ deliver_agent_image() {
         *) fail "invalid image delivery mode: $IMAGE_MODE" ;;
     esac
 }
+
+# Gator builds factory-base directly. Replace only the in-tree labeler's
+# single, matching FROM in the temporary context. Never rewrite custom images.
+stage_factory_apt() {
+    local source="$1" staged="$2" base="$ROOT_DIR/.agents/agents/gator/Dockerfile"
+    [[ "$source" == "$ROOT_DIR/.agents/agents/labeler/Dockerfile" ]] || return 0
+    awk '
+        NR == FNR {
+            if (toupper($1) == "FROM") {
+                shared = ($3 == "AS" && $4 == "factory-base")
+                if (shared) image = $2
+            }
+            if (shared) stage = stage $0 ORS
+            next
+        }
+        toupper($1) == "FROM" {
+            if (found || !image || $2 != image || NF != 2) exit 1
+            printf "%s", stage
+            print "FROM factory-base"
+            found = 1
+            next
+        }
+        { print }
+        END { if (!found) exit 1 }
+    ' "$base" "$staged" > "$PAYLOAD_PARENT/factory.Dockerfile" ||
+        fail "expected a single FROM with the same Ubuntu base as Gator in $source"
+    mv "$PAYLOAD_PARENT/factory.Dockerfile" "$staged"
+}
