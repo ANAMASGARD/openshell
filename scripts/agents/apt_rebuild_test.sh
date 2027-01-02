@@ -6,6 +6,13 @@
 set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 agent="${1:?expected agent name}"
+case "$agent" in
+    gator|labeler) ;;
+    *) echo 'expected gator or labeler' >&2; exit 2 ;;
+esac
+# Test the manifest's own build context and bundled tools even when the
+# operator's shell is configured for a local Gator experiment.
+unset GATOR_SANDBOX_FROM GATOR_CODEX_LOCAL_BIN GATOR_HARNESS
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -47,8 +54,22 @@ for build in first second; do
         -e OPENSHELL_AGENT_TASK=apt-launch-test -e OPENSHELL_AGENT_RUN_MODE=once \
         "$image" -ec '
             test "$(id -un)" = sandbox
-            test -z "$(dpkg --audit)"
+            audit="$(dpkg --audit)"
+            test -z "$audit"
+            node --version
             gh --version
+            case "$OPENSHELL_AGENT_ID" in
+                gator)
+                    codex --version
+                    git --version
+                    test -x /usr/local/bin/gh-gator
+                    ;;
+                labeler)
+                    claude --version
+                    uv --version
+                    /usr/bin/python3 /opt/openshell/.agents/agents/labeler/run.py --help >/dev/null
+                    ;;
+            esac
             cd /etc/openshell/agent-payload
             OPENSHELL_AGENT_PAYLOAD_VERSION="$(jq -r .payload_version tooling.json)"
             export OPENSHELL_AGENT_PAYLOAD_VERSION

@@ -135,38 +135,4 @@ TEST_DRIVER=podman TEST_ENGINE=podman run_transport > "$tmp/out"
 grep -Fxq 'openshell/agent-gator:test' "$tmp/out"
 echo 'ok - Podman delivery retains the local-engine path'
 
-# Exercise the single-stage Ubuntu layout used by the labeler without needing
-# a second agent checkout, network access, or a real container engine.
-gator="$ROOT_DIR/.agents/agents/gator/Dockerfile"
-labeler="$ROOT_DIR/.agents/agents/labeler/Dockerfile"
-export PAYLOAD_PARENT="$tmp"
-stage_labeler() ( stage_factory_apt "$labeler" "$tmp/staged" )
-awk '$1 == "FROM" { print "FROM", $2; exit }' "$gator" > "$tmp/source"
-echo 'RUN apt-get update && apt-get install -y gh' >> "$tmp/source"
-cp "$tmp/source" "$tmp/staged"
-stage_labeler
-for file in "$gator" "$tmp/staged"; do
-    grep -Eq '^FROM docker\.io/library/ubuntu:24\.04@sha256:[a-f0-9]{64} AS factory-base$' "$file"
-    grep -Eq 'https://snapshot\.ubuntu\.com/ubuntu/[0-9]{8}T[0-9]{6}Z/' "$file"
-    grep -Fq 'Suites: noble noble-updates noble-security' "$file"
-    grep -Fq 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' "$file"
-    awk '/snapshot.ubuntu.com/ { snapshot++ } /apt-get/ && !snapshot { exit 1 }
-         END { if (snapshot != 1) exit 1 }' "$file"
-    if grep -Eq 'deb.nodesource.com/setup_|cli.github.com/packages stable|archive.ubuntu.com|security.ubuntu.com' "$file"; then
-        fail "live repository in $file"
-    fi
-done
-grep -Fxq 'FROM factory-base' "$tmp/staged"
-grep -Fxq 'RUN apt-get update && apt-get install -y gh' "$tmp/staged"
-if grep -Fq 'CODEX_VERSION' "$tmp/staged"; then fail 'Gator tools leaked into labeler'; fi
-echo 'ok - factory images inherit one signed snapshot before apt runs'
-
-cp "$tmp/source" "$tmp/staged"
-stage_factory_apt "$tmp/custom/Dockerfile" "$tmp/staged"
-cmp "$tmp/source" "$tmp/staged"
-echo 'FROM ubuntu:latest' >> "$tmp/staged"
-expect_failure stage_labeler
-echo 'FROM ubuntu:latest' > "$tmp/staged"
-expect_failure stage_labeler
-grep -Fq 'same Ubuntu base' "$tmp/error"
-echo 'ok - custom images stay untouched and unexpected factory bases are rejected'
+bash "$SCRIPT_DIR/factory_apt_test.sh"
