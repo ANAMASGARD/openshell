@@ -2,6 +2,7 @@
 """Exercise the escalation job with the same GitHub fixtures as the labeler."""
 
 import importlib.util
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -91,6 +92,15 @@ def prepare(api):
 
 
 class EscalationTests(unittest.TestCase):
+    def test_read_early_hold_from_runner_output(self):
+        report = {"status": "held", "pending_review": "a" * 32}
+        raw = json.dumps(report)
+        self.assertEqual(job.read_report(raw), report)
+        output = raw + '\nOPENSHELL_AGENT_RESULT {"status":"blocked","reason":"held"}\n'
+        self.assertEqual(job.read_report(output), report)
+        with self.assertRaises(ValueError):
+            job.read_report(output.replace('"blocked"', '"complete"'))
+
     def test_only_trusted_apply_can_dispatch_a_validated_request(self):
         api = ReviewAPI()
         snapshot = prepare(api)["snapshot"]

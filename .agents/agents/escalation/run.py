@@ -273,6 +273,21 @@ def deliver(api, repo, number, db, publish, infer, now, delay):
             )
 
 
+def read_report(text):
+    """An early hold is printed by the runner without creating applied.json."""
+    lines = text.rstrip().splitlines()
+    marker = "OPENSHELL_AGENT_RESULT "
+    if len(lines) >= 2 and lines[-1].startswith(marker):
+        outcome = json.loads(lines[-1].removeprefix(marker))
+        report = json.loads(lines[-2])
+        if outcome.get("status") != "blocked" or outcome.get("reason") != report.get(
+            "status"
+        ):
+            raise ValueError("Runner outcome does not match a blocked review")
+        return report
+    return json.loads(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -296,7 +311,7 @@ def main():
             api,
             args.repo,
             args.item,
-            report=json.loads(args.report.read_text()),
+            report=read_report(args.report.read_text()),
             apply=args.apply,
         )
     elif args.apply:

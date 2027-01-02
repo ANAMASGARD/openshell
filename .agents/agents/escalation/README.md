@@ -13,6 +13,10 @@ an authorized labeler apply run. The operator must control both inputs. Never
 read a report from a pull request checkout, a model proposal or a preview.
 A blocked run can return a review request or a hold with `pending_review`.
 Only an application by a trusted executor supplies a new review ID.
+Capture the runner's stdout for exit code 2 and pass it to `--report` when
+preparation stops before writing `applied.json`. The job checks the final
+`OPENSHELL_AGENT_RESULT` line against the preceding report. Ignore other
+holds without a pending review.
 
 ```shell
 uv run --no-project python .agents/agents/escalation/run.py --item 123 --report applied.json --apply
