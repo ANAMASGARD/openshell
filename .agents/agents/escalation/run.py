@@ -6,10 +6,12 @@ import argparse
 import html
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,6 +21,7 @@ import reconciliation
 from github import GitHubClient, GitHubError
 
 HERE = Path(__file__).resolve().parent
+REPOSITORY = "ai-openshell/openshell"
 
 
 def summarize(request):
@@ -107,16 +110,32 @@ def comment(api, path, record, text):
         raise ValueError("Expected the dedicated Deimo installation")
 
 
-def signal(api, snapshot, path, report):
+def track(db, number, key):
+    """Commit discovery before any remote write or fallible summarization."""
+    with db:
+        db.execute(
+            "INSERT OR IGNORE INTO reviews (id, number, stage) VALUES (?, ?, 'pending')",
+            (key, number),
+        )
+
+
+def initialize(db):
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, number INTEGER, summary TEXT, sent TEXT, stage TEXT)"
+    )
+
+
+def signal(api, snapshot, path, report, db):
     """Retry missing writes by reading the existing record and label history first."""
-    key = review.fingerprint(snapshot)
     records = review.records(snapshot)
-    current = next((r for r in reversed(records) if r["kind"] == "request"), None)
-    if report.get("review_id", report.get("pending_review")) != key:
-        raise ValueError("Stale review assignment")
-    if current and current["id"] == key:
+    current = review.current_request(snapshot, records)
+    key = report.get("review_id", report.get("pending_review"))
+    if current:
+        if current["id"] != key:
+            raise ValueError("Stale review assignment")
+        track(db, snapshot["number"], key)
         if review.ATTENTION in snapshot["existing_labels"] or review.decision(
-            snapshot, key
+            snapshot, current
         ):
             return
         if any(r["id"] == key and r["kind"] == "follow_up" for r in records):
@@ -146,6 +165,9 @@ def signal(api, snapshot, path, report):
         if sorted(report["preserve"]) != sorted(snapshot["existing_labels"]):
             raise ValueError("Labels changed since review")
         request = checked_request(snapshot, report)
+        if key != review.fingerprint(snapshot, request):
+            raise ValueError("Stale review assignment")
+        track(db, snapshot["number"], key)
         record = {
             "kind": "request",
             "id": key,
@@ -165,7 +187,7 @@ def signal(api, snapshot, path, report):
     api(path + "/labels", method="POST", data={"labels": [review.ATTENTION]})
 
 
-def process(api, repo, number, *, report=None, apply=False):
+def process(api, repo, number, *, report=None, db=None):
     path = f"repos/{repo}/issues/{number}"
     with (
         reconciliation._item_lock(repo, number),
@@ -182,12 +204,13 @@ def process(api, repo, number, *, report=None, apply=False):
                 raise ValueError("Not an eligible review assignment")
             if report["status"] == "held" and not report.get("pending_review"):
                 raise ValueError("Missing prior review")
-            if apply:
+            if db is not None:
                 if review.ATTENTION not in snapshot["taxonomy"]["definitions"]:
                     raise ValueError(
                         "Provision attention:triage before enabling escalation"
                     )
-                signal(api, snapshot, path, report)
+                initialize(db)
+                signal(api, snapshot, path, report, db)
         return snapshot
 
 
@@ -210,9 +233,7 @@ def envelope(snapshot, key, stage, summary, now):
 
 def reconcile(api, repo, db, publish, *, infer=summarize, now=None, delay=86400):
     now = now or datetime.now(UTC)
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, number INTEGER, summary TEXT, sent TEXT, stage TEXT)"
-    )
+    initialize(db)
     items = api(
         f"repos/{repo}/issues?state=all&labels=attention%3Atriage&per_page=100",
         pages=True,
@@ -236,31 +257,39 @@ def reconcile(api, repo, db, publish, *, infer=summarize, now=None, delay=86400)
 def deliver(api, repo, number, db, publish, infer, now, delay):
     snap = process(api, repo, number)
     history = review.records(snap)
-    current = next((r for r in reversed(history) if r["kind"] == "request"), None)
-    if current is None:
-        return
-    key = current["id"]
-    unresolved = review.pending(snap) and snap["item_material"]["state"] == "open"
-    if unresolved:
-        row = db.execute("SELECT id FROM reviews WHERE id=?", (key,)).fetchone()
-        if not row:
-            summary = infer(current["request"])
-            with db:
-                db.execute(
-                    "INSERT OR IGNORE INTO reviews VALUES (?,?,?,NULL,'new')",
-                    (key, number, summary),
-                )
+    current = review.current_request(snap, history)
+    if snap["item_material"]["state"] != "open" or not review.pending(snap):
+        current = None
+    if current:
+        track(db, number, current["id"])
     for identity, summary, sent, stage in db.execute(
         "SELECT id,summary,sent,stage FROM reviews WHERE number=? AND stage!='resolved'",
         (number,),
     ).fetchall():
-        if not unresolved or identity != key:
+        if not current or identity != current["id"]:
+            if stage == "pending":
+                # A request resolved before first delivery needs no card. Keep
+                # the row if its GitHub write is still in flight or uncertain.
+                if any(r["kind"] == "request" and r["id"] == identity for r in history):
+                    with db:
+                        db.execute(
+                            "DELETE FROM reviews WHERE id=? AND stage='pending'",
+                            (identity,),
+                        )
+                continue
             event = "resolved"
-        elif stage == "new":
+        elif stage in {"pending", "new"}:
+            if stage == "pending":
+                summary = infer(current["request"])
+                with db:
+                    db.execute(
+                        "UPDATE reviews SET summary=?, stage='new' WHERE id=?",
+                        (summary, identity),
+                    )
             event = "requested"
-        elif stage == "requested" and (
-            any(r["kind"] == "follow_up" and r["id"] == key for r in history)
-            or (now - datetime.fromisoformat(sent)).total_seconds() >= delay
+        elif (
+            stage == "requested"
+            and (now - datetime.fromisoformat(sent)).total_seconds() >= delay
         ):
             event = "reminder"
         else:
@@ -273,7 +302,7 @@ def deliver(api, repo, number, db, publish, infer, now, delay):
             )
 
 
-def read_report(text):
+def read_report(text, *, require_marker=False):
     """An early hold is printed by the runner without creating applied.json."""
     lines = text.rstrip().splitlines()
     marker = "OPENSHELL_AGENT_RESULT "
@@ -285,35 +314,64 @@ def read_report(text):
         ):
             raise ValueError("Runner outcome does not match a blocked review")
         return report
+    if require_marker:
+        raise ValueError("Missing terminal labeler result")
     return json.loads(text)
 
 
-def main():
+def assigned_item(assignment, report):
+    """The trusted host supplies the assignment separately from sandbox output."""
+    args = json.loads(assignment)
+    if (
+        not isinstance(args, list)
+        or not args
+        or not all(isinstance(a, str) for a in args)
+    ):
+        raise ValueError("Invalid labeler assignment")
+    if "--apply" not in args or "--dry-run" in args:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]*", args[0]):
+        raise ValueError("Review delivery needs a canonical item number")
+    if report.get("status") == "review_requested" or (
+        report.get("status") == "held"
+        and review.ID.fullmatch(str(report.get("pending_review")))
+    ):
+        return int(args[0])
+    return None
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--repo", default="ai-openshell/openshell", choices=["ai-openshell/openshell"]
-    )
+    parser.add_argument("--repo", default=REPOSITORY, choices=[REPOSITORY])
     parser.add_argument("--apply", action="store_true")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--report", type=Path)
     mode.add_argument("--reconcile", type=Path, metavar="DATABASE")
-    parser.add_argument("--item", type=int)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--item", type=int)
+    source.add_argument("--assignment", help="Original factory assignment JSON")
+    parser.add_argument("--database", type=Path)
     parser.add_argument("--topic")
     parser.add_argument("--delay-seconds", type=int, default=86400)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     api = GitHubClient()
     if args.report:
-        if args.apply and not os.environ.get("GH_TOKEN"):
-            parser.error("Set GH_TOKEN to the dedicated Deimo installation token")
+        report = read_report(
+            args.report.read_text(), require_marker=args.assignment is not None
+        )
+        if args.assignment is not None:
+            args.item = assigned_item(args.assignment, report)
+            if args.item is None:
+                return
         if not args.item or args.item < 1:
             parser.error("Provide the assigned --item")
-        process(
-            api,
-            args.repo,
-            args.item,
-            report=read_report(args.report.read_text()),
-            apply=args.apply,
-        )
+        if not args.apply:
+            process(api, args.repo, args.item, report=report)
+            return
+        if not os.environ.get("GH_TOKEN") or not args.database:
+            parser.error("Set the Deimo installation token and provide --database")
+        with closing(sqlite3.connect(args.database)) as db:
+            process(api, args.repo, args.item, report=report, db=db)
     elif args.apply:
         if not args.topic or args.topic.startswith("-") or args.delay_seconds < 1:
             parser.error("Provide a Pub/Sub topic and a positive reminder interval")
@@ -334,7 +392,7 @@ def main():
                 timeout=45,
             )
 
-        with sqlite3.connect(args.reconcile) as db:
+        with closing(sqlite3.connect(args.reconcile)) as db:
             reconcile(api, args.repo, db, send, delay=args.delay_seconds)
     else:
         print("Preview only. No writes, inference or notifications.")

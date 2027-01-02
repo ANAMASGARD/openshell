@@ -259,9 +259,9 @@ def prepare(
         snapshot["assessment_only"] = bool(assessment_only)
         _hydrate(snapshot, api)
         if pending := human_review.pending(snapshot):
-            return _report(snapshot, "held", "Awaiting a documented triage decision") | {
-                "pending_review": pending
-            }
+            return _report(
+                snapshot, "held", "Awaiting a documented triage decision"
+            ) | {"pending_review": pending}
         if not assessment_only:
             material = _material(snapshot)
             if discovery["status"] == "found" and not (
@@ -726,7 +726,9 @@ def apply(
                 and executor
                 and executor.casefold() in actors
             ):
-                report["review_id"] = human_review.fingerprint(snapshot)
+                report["review_id"] = human_review.fingerprint(
+                    snapshot, report["request_human_review"]
+                )
             if report["status"] != "preview":
                 return report
             if expected_preview is not None:

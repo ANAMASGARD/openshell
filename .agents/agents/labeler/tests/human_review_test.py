@@ -3,6 +3,7 @@
 
 import importlib.util
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -18,6 +19,7 @@ from reconciliation_test import LiveAPI
 spec = importlib.util.spec_from_file_location(
     "escalation", Path(__file__).resolve().parents[2] / "escalation/run.py"
 )
+assert spec is not None and spec.loader is not None
 job = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(job)
 
@@ -92,6 +94,10 @@ def prepare(api):
 
 
 class EscalationTests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+
     def test_read_early_hold_from_runner_output(self):
         report = {"status": "held", "pending_review": "a" * 32}
         raw = json.dumps(report)
@@ -100,6 +106,69 @@ class EscalationTests(unittest.TestCase):
         self.assertEqual(job.read_report(output), report)
         with self.assertRaises(ValueError):
             job.read_report(output.replace('"blocked"', '"complete"'))
+
+    def test_factory_handoff_checks_assignment_preview_and_replay(self):
+        api = ReviewAPI()
+        report = request(api)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(job, "REPOSITORY", REPO),
+            patch.object(job, "GitHubClient", return_value=api),
+            patch.dict(os.environ, GH_TOKEN="fixture"),
+        ):
+            path = Path(directory) / "output"
+            database = Path(directory) / "reviews.sqlite"
+
+            def handoff(item, mode):
+                job.main(
+                    [
+                        "--assignment",
+                        json.dumps([item, mode]),
+                        "--report",
+                        str(path),
+                        "--database",
+                        str(database),
+                        "--apply",
+                    ]
+                )
+
+            path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "Missing terminal"):
+                handoff("3", "--apply")
+            path.write_text(
+                json.dumps(report)
+                + '\nOPENSHELL_AGENT_RESULT {"status":"blocked","reason":"review_requested"}\n'
+            )
+            handoff("3", "--dry-run")
+            self.assertFalse(database.exists())
+            self.assertEqual(api.writes, [])
+            with self.assertRaises(ValueError):
+                handoff("03", "--apply")
+            handoff("3", "--apply")
+            handoff("3", "--apply")
+            self.assertEqual(api.writes, ["comment", "label"])
+            self.assertTrue(database.exists())
+            api.labels.remove(review.ATTENTION)
+            api.removed = True
+            held = prepare(api)
+            path.write_text(
+                json.dumps(held)
+                + '\nOPENSHELL_AGENT_RESULT {"status":"blocked","reason":"held"}\n'
+            )
+            handoff("3", "--apply")
+            handoff("3", "--apply")
+            self.assertEqual(api.writes, ["comment", "label", "comment"])
+
+    def test_resolution_before_delivery_needs_no_card(self):
+        api = ReviewAPI()
+        report = request(api)
+        job.process(api, REPO, 3, report=report, db=self.db)
+        api.labels.remove(review.ATTENTION)
+        api.add_comment("maintainer", "/deimo accept " + report["review_id"])
+        job.reconcile(api, REPO, self.db, self.fail, infer=self.fail)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM reviews").fetchone(), (0,)
+        )
 
     def test_only_trusted_apply_can_dispatch_a_validated_request(self):
         api = ReviewAPI()
@@ -116,7 +185,7 @@ class EscalationTests(unittest.TestCase):
                 )
                 self.assertEqual("review_id" in report, actor == "maintainer")
         self.assertEqual(api.writes, [])
-        job.process(api, REPO, 3, report=report, apply=True)
+        job.process(api, REPO, 3, report=report, db=self.db)
         held = reconciliation.apply(
             snapshot, {}, api=api, trusted_actors={"maintainer"}
         )
@@ -126,9 +195,8 @@ class EscalationTests(unittest.TestCase):
     def test_removal_and_timed_reminder_share_one_notification(self):
         api = ReviewAPI()
         report = request(api)
-        job.process(api, REPO, 3, report=report, apply=True)
-        db = sqlite3.connect(":memory:")
-        self.addCleanup(db.close)
+        job.process(api, REPO, 3, report=report, db=self.db)
+        db = self.db
         events = []
         now = datetime.now(UTC)
 
@@ -145,8 +213,9 @@ class EscalationTests(unittest.TestCase):
         sweep(0)
         api.labels.remove(review.ATTENTION)
         api.removed = True
-        job.process(api, REPO, 3, report=prepare(api), apply=True)
+        job.process(api, REPO, 3, report=prepare(api), db=self.db)
         sweep(0)
+        self.assertEqual(len(events), 1)
         sweep(2)
         self.assertEqual(
             [e["issueHumanReview"]["stage"] for e in events], ["requested", "reminder"]
@@ -164,7 +233,7 @@ class EscalationTests(unittest.TestCase):
                 job.process(api, REPO, 3, report=report)
                 self.assertEqual(api.writes, [])
                 for _ in range(2):
-                    job.process(api, REPO, 3, report=report, apply=True)
+                    job.process(api, REPO, 3, report=report, db=self.db)
                 self.assertEqual(api.writes, ["comment", "label"])
                 self.assertNotIn("@someone", api.collections["comments"][0]["body"])
                 self.assertEqual(prepare(api)["status"], "held")
@@ -173,7 +242,7 @@ class EscalationTests(unittest.TestCase):
                 for _ in range(2):
                     held = prepare(api)
                     self.assertEqual(held["pending_review"], report["review_id"])
-                    job.process(api, REPO, 3, report=held, apply=True)
+                    job.process(api, REPO, 3, report=held, db=self.db)
                 self.assertEqual(api.writes, ["comment", "label", "comment"])
                 self.assertEqual(api.labels, ["state:accepted", "area:old"])
                 decision = "/deimo accept " + report["review_id"]
@@ -187,9 +256,8 @@ class EscalationTests(unittest.TestCase):
     def test_recover_missed_notification_and_replay(self):
         api = ReviewAPI()
         report = request(api)
-        job.process(api, REPO, 3, report=report, apply=True)
-        db = sqlite3.connect(":memory:")
-        self.addCleanup(db.close)
+        job.process(api, REPO, 3, report=report, db=self.db)
+        db = self.db
         infer = Mock(return_value="Please confirm scope")
         publish = Mock(side_effect=[TimeoutError(), None, None, None])
         now = datetime.now(UTC)
@@ -220,18 +288,110 @@ class EscalationTests(unittest.TestCase):
             ["requested", "requested", "reminder", "resolved"],
         )
 
+    def test_only_cited_discussion_changes_allow_reassessment(self):
+        for pull in (True, False):
+            with self.subTest(pull=pull):
+                api = ReviewAPI(pull)
+                cited = api.add_comment("maintainer", "Scope is disputed")
+                report = request(api)
+                details = report["request_human_review"]
+                details["evidence"] = ["comment:1"]
+                report["review_id"] = review.fingerprint(
+                    job.process(api, REPO, 3), details
+                )
+                job.process(api, REPO, 3, report=report, db=self.db)
+                api.labels.remove(review.ATTENTION)
+                api.add_comment("maintainer", "Thanks for the update!")
+                self.assertEqual(prepare(api)["pending_review"], report["review_id"])
+                cited["body"] = "The scope has changed"
+                self.assertEqual(prepare(api)["status"], "ready")
+
+    def test_revert_does_not_reapply_a_previously_removed_signal(self):
+        api = ReviewAPI()
+        first = request(api)
+        job.process(api, REPO, 3, report=first, db=self.db)
+        api.labels.remove(review.ATTENTION)
+        original = api.item["body"]
+        api.item["body"] = "A different concern"
+        job.process(api, REPO, 3, report=request(api), db=self.db)
+        api.labels.remove(review.ATTENTION)
+        api.removed = True
+        api.item["body"] = original
+        for _ in range(2):
+            held = prepare(api)
+            self.assertEqual(held["pending_review"], first["review_id"])
+            job.process(api, REPO, 3, report=held, db=self.db)
+        self.assertEqual(
+            api.writes, ["comment", "label", "comment", "label", "comment"]
+        )
+
+    def test_latest_decision_wins_even_if_comments_have_same_timestamp(self):
+        api = ReviewAPI()
+        report = request(api)
+        key = report["review_id"]
+        api.add_comment("maintainer", f"/deimo accept {key}")
+        job.process(api, REPO, 3, report=report, db=self.db)
+        api.labels.remove(review.ATTENTION)
+        self.assertEqual(prepare(api)["status"], "held")
+        api.add_comment("maintainer", f"/deimo decline {key}")
+        self.assertEqual(prepare(api)["status"], "held")
+        api.add_comment("maintainer", f"/deimo accept {key}")
+        self.assertEqual(prepare(api)["status"], "ready")
+        api.add_comment("maintainer", f"/deimo decline {key}")
+        self.assertEqual(prepare(api)["status"], "held")
+
+    def test_delivery_after_removal_before_first_sweep_and_failed_inference(self):
+        api = ReviewAPI()
+        report = request(api)
+        events = []
+        infer = Mock(side_effect=[TimeoutError(), "Conflict"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reviews.sqlite"
+            db = sqlite3.connect(path)
+            job.process(api, REPO, 3, report=report, db=db)
+            db.close()
+            api.labels.remove(review.ATTENTION)
+            api.removed = True
+            db = sqlite3.connect(path)
+            self.addCleanup(db.close)
+            start = datetime.now(UTC)
+
+            def sweep(seconds):
+                job.reconcile(
+                    api,
+                    REPO,
+                    db,
+                    events.append,
+                    infer=infer,
+                    now=start + timedelta(seconds=seconds),
+                    delay=60,
+                )
+
+            with self.assertRaisesRegex(RuntimeError, "TimeoutError"):
+                sweep(0)
+            sweep(1)
+            job.process(api, REPO, 3, report=prepare(api), db=db)
+            sweep(60)
+            self.assertEqual(len(events), 1)
+            sweep(61)
+            sweep(1000)
+            self.assertEqual(
+                [e["issueHumanReview"]["stage"] for e in events],
+                ["requested", "reminder"],
+            )
+
     def test_forgery_stale_and_partial(self):
         api = ReviewAPI()
         report = request(api)
-        job.process(api, REPO, 3, report=report, apply=True)
+        job.process(api, REPO, 3, report=report, db=self.db)
         api.labels.remove(review.ATTENTION)
-        job.process(api, REPO, 3, report=prepare(api), apply=True)
+        job.process(api, REPO, 3, report=prepare(api), db=self.db)
         self.assertEqual(api.writes, ["comment", "label", "label"])
         api.labels.remove(review.ATTENTION)
         api.collections["comments"][0]["user"] = {"login": "reader", "type": "User"}
         self.assertEqual(prepare(api)["status"], "ready")
         api.item["body"] = "different"
         with self.assertRaises(ValueError):
-            job.process(api, REPO, 3, report=report, apply=True)
+            job.process(api, REPO, 3, report=report, db=self.db)
         api.labels.append(review.ATTENTION)
         self.assertEqual(prepare(api)["status"], "held")
